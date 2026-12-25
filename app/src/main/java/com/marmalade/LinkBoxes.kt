@@ -90,58 +90,6 @@ fun LinkCard(
     beforeFlip: () -> Unit, onOpen: (Int, Int) -> Unit, onDelete: () -> Unit
 ) {
     val density = LocalDensity.current
-    val w = with(density) { 240.dp.roundToPx() }
-    val h = with(density) { 104.dp.roundToPx() }
-    val maxX = (areaW - w).coerceAtLeast(0).toFloat()
-    var dragX by remember { mutableFloatStateOf(0f) }
-    var dragY by remember { mutableFloatStateOf(0f) }
-    var dragging by remember { mutableStateOf(false) }
-    var flipped by remember { mutableStateOf(false) }
-    val flipNow by rememberUpdatedState({ beforeFlip(); flipped = !flipped })
-    val turn by animateFloatAsState(if (flipped) 180f else 0f, spring(0.7f, 200f), label = "turn")
-    val tilt by animateFloatAsState(if (dragging) 18f else 7f, label = "tilt")
-
-    fun restingY() = edit.lineY(box.anchor) + box.dy * density.density
-
-    val info = remember(box.id, flipped) {
-        val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
-        val text = store.page(box.tnote, page).text
-        val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
-        Info(store.note(box.tnote).title.ifBlank { "Untitled" }, page, text, number)
-    }
-    val length = words(box.word).size
-    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-    val accent = MaterialTheme.colorScheme.primary.toArgb()
-    val picture = remember(info, ink) {
-        val all = words(info.text).map { it.value }
-        val at = info.number - 1
-        fun part(from: Int, to: Int) =
-            all.subList(from.coerceIn(0, all.size), to.coerceIn(0, all.size)).joinToString(" ")
-        val face = edit.faces[1]
-        if (info.number > 0) lens(
-            w, h, part(at - 8, at - 3), part(at - 3, at), box.word,
-            part(at + length, at + length + 3), part(at + length + 3, at + length + 8), face, ink, accent
-        ) else lens(
-            w, h, if (box.tpage == 0L) "Whole note" else "Page ${info.page}",
-            "", info.title, "", part(0, 6), face, ink, accent
-        )
-    }.asImageBitmap()
-
-    val shape = RoundedCornerShape(18.dp)
-    Box(
-        Modifier
-            .offset {
-                tick() // moves with scrolling without rebuilding the box
-                if (dragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
-                else IntOffset((box.x * maxX).roundToInt(), restingY().roundToInt())
-            }
-            .size(240.dp, 104.dp)
-@Composable
-fun LinkCard(
-    store: NoteStore, box: LinkBox, edit: RichEditText, tick: () -> Int, areaW: Int,
-    beforeFlip: () -> Unit, onOpen: (Int, Int) -> Unit, onDelete: () -> Unit
-) {
-    val density = LocalDensity.current
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("boxes", Context.MODE_PRIVATE) }
     var bw by remember { mutableFloatStateOf(prefs.getFloat("w${box.id}", 240f)) }
