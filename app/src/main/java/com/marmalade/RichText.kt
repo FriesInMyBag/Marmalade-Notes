@@ -268,4 +268,4 @@ fun locate(text: String, phrase: String, old: Int): Int {
     return (0..all.size - find.size)
         .filter { all.subList(it, it + find.size) == find }
         .minByOrNull { kotlin.math.abs(it + 1 - old) }?.plus(1) ?: 0
-} 
+}
