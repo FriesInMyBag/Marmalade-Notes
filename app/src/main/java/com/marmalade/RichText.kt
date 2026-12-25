@@ -17,6 +17,7 @@ const val MARK_MASK = 7 shl 6
 val MARKS = intArrayOf(0, 0x80FFD60A.toInt(), 0x80FF8A3D.toInt(), 0x8034C759.toInt(), 0x80FF5C8A.toInt())
 
 fun loadFaces(context: Context): List<Typeface> {
+    imageDir = java.io.File(context.filesDir, "images")
     val fallback = listOf(Typeface.SANS_SERIF, Typeface.SERIF, Typeface.MONOSPACE)
     return SLOTS.mapIndexed { i, slot ->
         val custom = fontFile(context, slot)
@@ -62,13 +63,18 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
         if (e[a] == '\n') { a++; continue }
         val f = formats[a]
         var b = a + 1
-        while (b < to && formats[b] == f && e[b] != '\n') b++
+        while (e[a] != '\uFFFC' && b < to && formats[b] == f && e[b] != '\n' && e[b] != '\uFFFC') b++
         e.setSpan(Look(faces[f and FONT_MASK], f), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         val mark = (f and MARK_MASK) shr 6
         if (mark > 0) e.setSpan(Mark(MARKS[mark]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (e[a] == '\uFFFC') imageSpanDrawable(f shr 9)?.let {
+            e.setSpan(Picture(it), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
         a = b
     }
 }
+
+private class Picture(d: android.graphics.drawable.Drawable) : android.text.style.ImageSpan(d), Mine
 
 private data class Snap(val text: String, val formats: List<Int>, val cursor: Int)
 
@@ -222,6 +228,15 @@ class RichEditText(context: Context) : EditText(context) {
         val a = minOf(selectionStart, selectionEnd).coerceAtLeast(0)
         val b = maxOf(selectionStart, selectionEnd).coerceAtLeast(0)
         editableText.replace(a, b, value)
+    }
+    
+    fun insertImage(image: Int) {
+        if (length() + 2 > MAX_CHARS) return
+        val old = current
+        current = old or (image shl 9)
+        insert("\uFFFC")
+        current = old
+        insert("\n")
     }
 
     fun check() {
