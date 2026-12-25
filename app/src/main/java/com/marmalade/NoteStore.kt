@@ -14,12 +14,12 @@ data class Note(
     val preview: String, val folder: String, val color: Int
 )
 data class Page(val uid: Long, val text: String, val spans: String)
-data class LinkBox(
-    val id: Long, val x: Float, val y: Float,
+class LinkBox(
+    val id: Long, var x: Float, var anchor: Int, var dy: Float,
     val tnote: Long, val tpage: Long, val word: String, val idx: Int
 )
 
-class NoteStore(context: Context) : SQLiteOpenHelper(context, "notes.db", null, 2) {
+class NoteStore(context: Context) : SQLiteOpenHelper(context, "notes.db", null, 3) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.disableWriteAheadLogging()
@@ -30,20 +30,28 @@ class NoteStore(context: Context) : SQLiteOpenHelper(context, "notes.db", null, 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, font INTEGER, pinned INTEGER, trashed INTEGER, updated INTEGER)")
         db.execSQL("CREATE TABLE pages(note INTEGER, num INTEGER, text TEXT, PRIMARY KEY(note, num))")
-        upgrade(db)
+        version2(db)
+        version3(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
-        if (old < 2) upgrade(db)
+        if (old < 2) version2(db)
+        if (old < 3) version3(db)
     }
 
-    private fun upgrade(db: SQLiteDatabase) {
+    private fun version2(db: SQLiteDatabase) {
         db.execSQL("ALTER TABLE notes ADD COLUMN folder TEXT NOT NULL DEFAULT ''")
         db.execSQL("ALTER TABLE notes ADD COLUMN color INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE pages ADD COLUMN spans TEXT NOT NULL DEFAULT ''")
         db.execSQL("ALTER TABLE pages ADD COLUMN uid INTEGER NOT NULL DEFAULT 0")
         db.execSQL("UPDATE pages SET uid = rowid")
         db.execSQL("CREATE TABLE boxes(id INTEGER PRIMARY KEY AUTOINCREMENT, note INTEGER, page INTEGER, x REAL, y REAL, tnote INTEGER, tpage INTEGER, word TEXT, idx INTEGER)")
+    }
+
+    private fun version3(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE boxes ADD COLUMN anchor INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE boxes ADD COLUMN dy REAL NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE boxes SET dy = y * 400")
     }
 
     private fun run(sql: String, vararg args: Any) = writableDatabase.execSQL(sql, args)
@@ -130,24 +138,26 @@ class NoteStore(context: Context) : SQLiteOpenHelper(context, "notes.db", null, 
     }
 
     fun boxes(page: Long): List<LinkBox> =
-        readableDatabase.rawQuery("SELECT id, x, y, tnote, tpage, word, idx FROM boxes WHERE page = ?", arrayOf("$page")).use { c ->
+        readableDatabase.rawQuery("SELECT id, x, anchor, dy, tnote, tpage, word, idx FROM boxes WHERE page = ?", arrayOf("$page")).use { c ->
             buildList {
                 while (c.moveToNext()) add(
-                    LinkBox(c.getLong(0), c.getFloat(1), c.getFloat(2), c.getLong(3), c.getLong(4), c.getString(5), c.getInt(6))
+                    LinkBox(c.getLong(0), c.getFloat(1), c.getInt(2), c.getFloat(3),
+                        c.getLong(4), c.getLong(5), c.getString(6), c.getInt(7))
                 )
             }
         }
 
     fun boxCount(note: Long) = number("SELECT COUNT(*) FROM boxes WHERE note = ?", note)
 
-    fun addBox(note: Long, page: Long, tnote: Long, tpage: Long, word: String, idx: Int) = run(
-        "INSERT INTO boxes(note, page, x, y, tnote, tpage, word, idx) VALUES(?, ?, 0.5, 0.2, ?, ?, ?, ?)",
-        note, page, tnote, tpage, word, idx
+    fun addBox(note: Long, page: Long, tnote: Long, tpage: Long, word: String, idx: Int, anchor: Int) = run(
+        "INSERT INTO boxes(note, page, x, y, tnote, tpage, word, idx, anchor) VALUES(?, ?, 0.5, 0, ?, ?, ?, ?, ?)",
+        note, page, tnote, tpage, word, idx, anchor
     )
 
-    fun moveBox(id: Long, x: Float, y: Float) = run("UPDATE boxes SET x = ?, y = ? WHERE id = ?", x, y, id)
+    fun moveBox(b: LinkBox) = run("UPDATE boxes SET x = ?, anchor = ?, dy = ? WHERE id = ?", b.x, b.anchor, b.dy, b.id)
+
     fun deleteBox(id: Long) {
         run("DELETE FROM boxes WHERE id = ?", id)
         run("VACUUM")
     }
-} 
+}
