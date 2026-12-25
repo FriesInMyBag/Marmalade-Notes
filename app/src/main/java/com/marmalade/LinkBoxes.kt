@@ -167,18 +167,122 @@ fun LinkCard(
                 Text(info.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                 val where = if (box.tpage == 0L) "Whole note" else "Page ${info.page}"
                 val which = when {
-                    box.word.isEmpty() -> ""
-                    info.number == 0 -> " · words were removed"
-                    length == 1 -> " · ${ordinal(info.number)} word"
-                    else -> " · ${ordinal(info.number)} to ${ordinal(info.number + length - 1)} word"
+@Composable
+fun LinkCard(
+    store: NoteStore, box: LinkBox, edit: RichEditText, tick: () -> Int, areaW: Int,
+    beforeFlip: () -> Unit, onOpen: (Int, Int) -> Unit, onDelete: () -> Unit
+) {
+    val density = LocalDensity.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember { context.getSharedPreferences("boxes", Context.MODE_PRIVATE) }
+    var bw by remember { mutableFloatStateOf(prefs.getFloat("w${box.id}", 240f)) }
+    var bh by remember { mutableFloatStateOf(prefs.getFloat("h${box.id}", 104f)) }
+    val widest = (areaW / density.density).coerceIn(180f, 360f)
+    val w = with(density) { minOf(bw, widest).dp.roundToPx() }
+    val h = with(density) { bh.dp.roundToPx() }
+    val maxX = (areaW - w).coerceAtLeast(0).toFloat()
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var dragY by remember { mutableFloatStateOf(0f) }
+    var dragging by remember { mutableStateOf(false) }
+    var flipped by remember { mutableStateOf(false) }
+    val flipNow by rememberUpdatedState({ beforeFlip(); flipped = !flipped })
+    val turn by animateFloatAsState(if (flipped) 180f else 0f, spring(0.7f, 200f), label = "turn")
+    val tilt by animateFloatAsState(if (dragging) 18f else 7f, label = "tilt")
+
+    fun restingY() = edit.lineY(box.anchor) + box.dy * density.density
+
+    val info = remember(box.id, flipped) {
+        val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
+        val text = store.page(box.tnote, page).text
+        val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
+        Info(store.note(box.tnote).title.ifBlank { "Untitled" }, page, text, number)
+    }
+    val length = words(box.word).size
+    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
+    val accent = MaterialTheme.colorScheme.primary.toArgb()
+    val shape = RoundedCornerShape(18.dp)
+
+    Box(
+        Modifier
+            .offset {
+                tick()
+                if (dragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
+                else IntOffset((box.x * maxX).roundToInt(), restingY().roundToInt())
+            }
+            .size(minOf(bw, widest).dp, bh.dp)
+            .pointerInput(box.id) { detectTapGestures(onDoubleTap = { flipNow() }) }
+            .pointerInput(box.id, maxX, h) {
+                detectDragGestures(
+                    onDragStart = { dragX = box.x * maxX; dragY = restingY(); dragging = true },
+                    onDragCancel = { dragging = false },
+                    onDragEnd = {
+                        box.x = if (maxX > 0) dragX / maxX else 0f
+                        box.anchor = edit.anchorAt(dragY.roundToInt())
+                        box.dy = (dragY - edit.lineY(box.anchor)) / density.density
+                        store.moveBox(box)
+                        dragging = false
+                    }
+                ) { change, d ->
+                    change.consume()
+                    dragX = (dragX + d.x).coerceIn(0f, maxX)
+                    dragY = (dragY + d.y).coerceIn(0f, (edit.height - h).coerceAtLeast(0).toFloat())
                 }
-                Text(where + which, maxLines = 1, style = MaterialTheme.typography.labelSmall)
-                Row {
-                    TextButton(onClick = {
-                        onOpen(info.page, if (info.number > 0) info.number * 10 + length else 0)
-                    }) { Text("Open") }
-                    TextButton(onClick = onDelete) { Text("Remove") }
+            }
+            .graphicsLayer { rotationY = turn; rotationX = tilt; cameraDistance = 14 * density.density }
+    ) {
+        Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(MaterialTheme.colorScheme.primary, shape))
+        Box(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (turn <= 90f) {
+                val picture = remember(info, ink, w, h) {
+                    val all = words(info.text).map { it.value }
+                    val at = info.number - 1
+                    fun part(from: Int, to: Int) =
+                        all.subList(from.coerceIn(0, all.size), to.coerceIn(0, all.size)).joinToString(" ")
+                    val face = edit.faces[1]
+                    if (info.number > 0) lens(
+                        w, h, part(at - 8, at - 3), part(at - 3, at), box.word,
+                        part(at + length, at + length + 3), part(at + length + 3, at + length + 8), face, ink, accent
+                    ) else lens(
+                        w, h, if (box.tpage == 0L) "Whole note" else "Page ${info.page}",
+                        "", info.title, "", part(0, 6), face, ink, accent
+                    )
+                }.asImageBitmap()
+                Image(picture, "Linked text", Modifier.fillMaxSize())
+            } else Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                    Text(info.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    val where = if (box.tpage == 0L) "Whole note" else "Page ${info.page}"
+                    val which = when {
+                        box.word.isEmpty() -> ""
+                        info.number == 0 -> " · words were removed"
+                        length == 1 -> " · ${ordinal(info.number)} word"
+                        else -> " · ${ordinal(info.number)} to ${ordinal(info.number + length - 1)} word"
+                    }
+                    Text(where + which, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                    Row {
+                        TextButton(onClick = {
+                            onOpen(info.page, if (info.number > 0) info.number * 10 + length else 0)
+                        }) { Text("Open") }
+                        TextButton(onClick = onDelete) { Text("Remove") }
+                    }
                 }
+                Text(
+                    "⤡",
+                    Modifier.align(Alignment.BottomEnd).size(36.dp).pointerInput(box.id) {
+                        detectDragGestures(onDragEnd = {
+                            prefs.edit().putFloat("w${box.id}", bw).putFloat("h${box.id}", bh).apply()
+                        }) { change, d ->
+                            change.consume()
+                            bw = (bw + d.x / density.density).coerceIn(180f, 360f)
+                            bh = (bh + d.y / density.density).coerceIn(104f, 300f)
+                        }
+                    },
+                    style = MaterialTheme.typography.titleLarge
+                )
             }
         }
     }
