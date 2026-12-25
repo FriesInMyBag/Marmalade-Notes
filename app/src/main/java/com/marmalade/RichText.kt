@@ -43,10 +43,37 @@ private class Look(val face: Typeface, val f: Int) : MetricAffectingSpan(), Mine
 
 private class Mark(color: Int) : BackgroundColorSpan(color), Mine
 
+fun decode(spans: String, length: Int, defaultFont: Int): MutableList<Int> {
+    val out = ArrayList<Int>(length)
+    spans.split(';').filter { it.isNotEmpty() }.forEach {
+        val (n, f) = it.split(':')
+        repeat(n.toInt()) { out.add(f.toInt()) }
+    }
+    while (out.size < length) out.add(defaultFont)
+    while (out.size > length) out.removeAt(out.lastIndex)
+    return out
+}
+
+// Styles one range. Spans never cross a line break, so one line can be redrawn alone.
+fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to: Int) {
+    e.getSpans(from, to, Mine::class.java).forEach { e.removeSpan(it) }
+    var a = from
+    while (a < to) {
+        if (e[a] == '\n') { a++; continue }
+        val f = formats[a]
+        var b = a + 1
+        while (b < to && formats[b] == f && e[b] != '\n') b++
+        e.setSpan(Look(faces[f and FONT_MASK], f), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val mark = (f and MARK_MASK) shr 6
+        if (mark > 0) e.setSpan(Mark(MARKS[mark]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        a = b
+    }
+}
+
 private data class Snap(val text: String, val formats: List<Int>, val cursor: Int)
 
 class RichEditText(context: Context) : EditText(context) {
-    private val faces = loadFaces(context)
+    val faces = loadFaces(context)
     private val formats = ArrayList<Int>() // one style per character
     private val undos = ArrayList<Snap>()
     private val redos = ArrayList<Snap>()
@@ -54,6 +81,8 @@ class RichEditText(context: Context) : EditText(context) {
     private var lastSnap = 0L
     var current = 0 // style for the next typed text
     var changed: () -> Unit = {}
+    var edited: (at: Int, removed: Int, added: Int) -> Unit = { _, _, _ -> }
+    var moved: (() -> Unit)? = null
 
     init {
         background = null
@@ -65,8 +94,12 @@ class RichEditText(context: Context) : EditText(context) {
             InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         hint = "Start writing..."
         filters = arrayOf<InputFilter>(InputFilter.LengthFilter(MAX_CHARS))
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { moved?.invoke() } }
         addTextChangedListener(object : TextWatcher {
             private var removed = ""
+            private var from = 0
+            private var to = 0
+
             override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {
                 removed = s.substring(start, start + count)
                 val now = System.currentTimeMillis()
@@ -79,16 +112,41 @@ class RichEditText(context: Context) : EditText(context) {
                 val p = removed.commonPrefixWith(added).length
                 val max = minOf(removed.length, added.length) - p
                 val q = minOf(removed.commonSuffixWith(added).length, max)
-                repeat(removed.length - p - q) { formats.removeAt(start + p) }
-                repeat(added.length - p - q) { formats.add(start + p, current) }
+                val gone = removed.length - p - q
+                val new = added.length - p - q
+                if (gone > 0) formats.subList(start + p, start + p + gone).clear()
+                if (new > 0) formats.addAll(start + p, List(new) { current })
+                edited(start + p, gone, new)
+                from = start
+                to = start + count
             }
 
             override fun afterTextChanged(s: Editable) {
                 if (loading) return
-                render()
+                redraw(from, to)
                 changed()
             }
         })
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        moved?.invoke()
+    }
+
+    private fun redraw(from: Int, to: Int) {
+        val e = editableText
+        val a = TextUtils.lastIndexOf(e, '\n', from.coerceAtMost(e.length) - 1) + 1
+        var b = TextUtils.indexOf(e, '\n', to.coerceAtMost(e.length))
+        if (b < 0) b = e.length
+        paint(e, formats, faces, a, b)
+    }
+
+    private fun put(value: String) {
+        val styled = SpannableStringBuilder(value)
+        paint(styled, formats, faces, 0, styled.length)
+        setText(styled)
+        post { moved?.invoke() }
     }
 
     private fun snap() = Snap(text.toString(), formats.toList(), selectionStart.coerceAtLeast(0))
@@ -101,13 +159,16 @@ class RichEditText(context: Context) : EditText(context) {
 
     private fun restore(from: ArrayList<Snap>, to: ArrayList<Snap>) {
         if (from.isEmpty()) return
+        val old = text.toString()
         to.add(snap())
         val s = from.removeAt(from.lastIndex)
+        val p = old.commonPrefixWith(s.text).length
+        val q = minOf(old.commonSuffixWith(s.text).length, minOf(old.length, s.text.length) - p)
+        edited(p, old.length - p - q, s.text.length - p - q)
         loading = true
-        setText(s.text)
         formats.clear()
         formats.addAll(s.formats)
-        render()
+        put(s.text)
         setSelection(s.cursor.coerceAtMost(length()))
         loading = false
         lastSnap = 0
@@ -119,43 +180,25 @@ class RichEditText(context: Context) : EditText(context) {
 
     fun load(value: String, spans: String, defaultFont: Int) {
         loading = true
-        setText(value)
         formats.clear()
-        spans.split(';').filter { it.isNotEmpty() }.forEach {
-            val (n, f) = it.split(':')
-            repeat(n.toInt()) { formats.add(f.toInt()) }
-        }
-        while (formats.size < length()) formats.add(defaultFont)
-        while (formats.size > length()) formats.removeAt(formats.lastIndex)
-        render()
+        formats.addAll(decode(spans, value.length, defaultFont))
+        put(value)
+        scrollTo(0, 0)
         undos.clear()
         redos.clear()
         loading = false
     }
 
-    private fun runs(action: (Int, Int, Int) -> Unit) {
+    fun encode() = buildString {
         var start = 0
         for (i in 1..formats.size) {
             if (i == formats.size || formats[i] != formats[start]) {
-                action(start, i, formats[start])
+                append("${i - start}:${formats[start]};")
                 start = i
             }
         }
     }
 
-    fun encode() = buildString { runs { a, b, f -> append("${b - a}:$f;") } }
-
-    private fun render() {
-        val e = editableText
-        e.getSpans(0, e.length, Mine::class.java).forEach { e.removeSpan(it) }
-        runs { a, b, f ->
-            e.setSpan(Look(faces[f and FONT_MASK], f), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            val mark = (f and MARK_MASK) shr 6
-            if (mark > 0) e.setSpan(Mark(MARKS[mark]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-    }
-
-    // Changes the selection if there is one, and the next typed text
     fun style(mask: Int, value: Int) {
         current = (current and mask.inv()) or value
         val a = minOf(selectionStart, selectionEnd)
@@ -163,7 +206,7 @@ class RichEditText(context: Context) : EditText(context) {
         if (a >= 0 && b > a) {
             remember()
             for (i in a until b) formats[i] = (formats[i] and mask.inv()) or value
-            render()
+            redraw(a, b)
             changed()
         }
     }
@@ -192,18 +235,37 @@ class RichEditText(context: Context) : EditText(context) {
         }
     }
 
-    fun jumpTo(number: Int) = post {
-        val match = words(text.toString()).getOrNull(number - 1) ?: return@post
+    // Screen position of the line holding a character
+    fun lineY(anchor: Int): Int {
+        val l = layout ?: return 0
+        return l.getLineTop(l.getLineForOffset(anchor.coerceIn(0, length()))) + totalPaddingTop - scrollY
+    }
+
+    fun anchorAt(y: Int): Int {
+        val l = layout ?: return 0
+        return l.getLineStart(l.getLineForVertical(y + scrollY - totalPaddingTop))
+    }
+
+    // code = first word number * 10 + how many words
+    fun jumpTo(code: Int) = post {
+        val all = words(text.toString())
+        val first = all.getOrNull(code / 10 - 1) ?: return@post
+        val last = all.getOrNull(code / 10 + code % 10 - 2) ?: first
         requestFocus()
-        setSelection(match.range.first, match.range.last + 1)
+        setSelection(first.range.first, last.range.last + 1)
     }
 }
 
-fun words(s: String) = Regex("[\\p{L}\\p{M}\\p{N}]+(['’\\-][\\p{L}\\p{M}\\p{N}]+)*").findAll(s).toList()
+private val WORD = Regex("[\\p{L}\\p{M}\\p{N}]+(['’\\-][\\p{L}\\p{M}\\p{N}]+)*")
 
-// Finds the linked word again, even if text before it was edited
-fun locate(text: String, word: String, old: Int): Int {
-    val all = words(text)
-    return all.indices.filter { all[it].value == word }
+fun words(s: String) = WORD.findAll(s).toList()
+
+// Finds the linked words again, even if text before them was edited
+fun locate(text: String, phrase: String, old: Int): Int {
+    val all = words(text).map { it.value }
+    val find = words(phrase).map { it.value }
+    if (find.isEmpty()) return 0
+    return (0..all.size - find.size)
+        .filter { all.subList(it, it + find.size) == find }
         .minByOrNull { kotlin.math.abs(it + 1 - old) }?.plus(1) ?: 0
-}
+} 
