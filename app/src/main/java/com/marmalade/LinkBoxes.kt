@@ -134,6 +134,8 @@ fun LinkCard(
                 tick() // moves with scrolling without rebuilding the box
                 if (dragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
                 else IntOffset((box.x * maxX).roundToInt(), restingY().roundToInt())
+            }
+            .size(240.dp, 104.dp)
 @Composable
 fun LinkCard(
     store: NoteStore, box: LinkBox, edit: RichEditText, tick: () -> Int, areaW: Int,
