@@ -116,6 +116,7 @@ fun Editor(
         onClose()
     }
     fun act(action: () -> Unit) { action(); fmt = edit.current }
+    val share = rememberShare(store, id, { save() }, { edit.insertImage(it) })
 
     remember {
         edit.changed = { later(); tick++ }
@@ -154,6 +155,9 @@ fun Editor(
                             item(if (pinned) "Unpin" else "Pin") { pinned = !pinned; store.pin(id, pinned) }
                             item("Folder") { naming = true }
                             item("Change color") { color = (color + 1) % NOTE_COLORS.size; store.setColor(id, color) }
+                            item("Add image") { share("image") }
+                            item("Export Marmalade file") { share("json") }
+                            item("Export PDF") { share("pdf") }
                             item("Share as text") {
                                 save()
                                 val all = (1..count).joinToString("\n\n") { store.page(id, it).text }
@@ -271,6 +275,7 @@ fun Editor(
             page = minOf(page, count)
             show()
         }
+        cleanImages(context, store)
         confirm = ""
     }
 }
