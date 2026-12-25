@@ -17,7 +17,7 @@ const val MARK_MASK = 7 shl 6
 val MARKS = intArrayOf(0, 0x80FFD60A.toInt(), 0x80FF8A3D.toInt(), 0x8034C759.toInt(), 0x80FF5C8A.toInt())
 
 fun loadFaces(context: Context): List<Typeface> {
-    imageDir = java.io.File(context.filesDir, "images")
+    imageDir = java.io.File(context.filesDir, "images")    
     val fallback = listOf(Typeface.SANS_SERIF, Typeface.SERIF, Typeface.MONOSPACE)
     return SLOTS.mapIndexed { i, slot ->
         val custom = fontFile(context, slot)
@@ -75,7 +75,6 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
 }
 
 private class Picture(d: android.graphics.drawable.Drawable) : android.text.style.ImageSpan(d), Mine
-
 class RichEditText(context: Context) : EditText(context) {
     val faces = loadFaces(context)
     private val formats = ArrayList<Int>() // one style per character
@@ -227,6 +226,7 @@ class RichEditText(context: Context) : EditText(context) {
         val b = maxOf(selectionStart, selectionEnd).coerceAtLeast(0)
         editableText.replace(a, b, value)
     }
+    
     fun insertImage(image: Int) {
         if (length() + 2 > MAX_CHARS) return
         val old = current
@@ -235,6 +235,7 @@ class RichEditText(context: Context) : EditText(context) {
         current = old
         insert("\n")
     }
+    
     fun check() {
         val at = selectionStart.coerceAtLeast(0)
         val line = text.toString().lastIndexOf('\n', at - 1) + 1
