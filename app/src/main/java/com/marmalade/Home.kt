@@ -59,6 +59,7 @@ fun Home(store: NoteStore, onOpen: (Long) -> Unit, onSettings: () -> Unit) {
                     TextButton({ grid = !grid }, colors = ink) { Text(if (grid) "List" else "Grid") }
                     TextButton({ trash = !trash }, colors = ink) { Text(if (trash) "Notes" else "Trash") }
                     TextButton(onSettings, colors = ink) { Text("Fonts") }
+                    ImportButton(store, ink, version) { version++ }
                 }
             }
             OutlinedTextField(
