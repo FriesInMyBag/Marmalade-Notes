@@ -1,6 +1,9 @@
 package com.marmalade
 
+import android.content.Context
 import android.graphics.*
+import android.text.SpannableStringBuilder
+import android.widget.TextView
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
@@ -22,18 +25,20 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
 
 private fun ordinal(n: Int) = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) {
     1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th"
 }
 
-// Sharp and large in the middle, smoothly blurred toward the edges
+// Sharp in the middle, smoothly blurred toward the edges
 private fun lens(
     w: Int, h: Int, above: String, left: String, word: String, right: String, below: String,
     face: Typeface, ink: Int, accent: Int
@@ -48,7 +53,7 @@ private fun lens(
     p.textSize = h * 0.25f
     p.color = accent
     p.isFakeBoldText = true
-    if (p.measureText(word) > w * 0.7f) p.textSize *= w * 0.7f / p.measureText(word)
+    if (p.measureText(word) > w * 0.8f) p.textSize *= w * 0.8f / p.measureText(word)
     val half = p.measureText(word) / 2
     c.drawText(word, w / 2f, h * 0.59f, p)
     p.color = ink
@@ -77,65 +82,80 @@ private fun lens(
     return blur
 }
 
+private class Info(val title: String, val page: Int, val text: String, val number: Int)
+
 @Composable
 fun LinkCard(
-    store: NoteStore, box: LinkBox, areaW: Int, areaH: Int,
+    store: NoteStore, box: LinkBox, edit: RichEditText, tick: () -> Int, areaW: Int,
     beforeFlip: () -> Unit, onOpen: (Int, Int) -> Unit, onDelete: () -> Unit
 ) {
-    val context = LocalContext.current
     val density = LocalDensity.current
     val w = with(density) { 240.dp.roundToPx() }
     val h = with(density) { 104.dp.roundToPx() }
     val maxX = (areaW - w).coerceAtLeast(0).toFloat()
-    val maxY = (areaH - h).coerceAtLeast(0).toFloat()
-    var x by remember(box.id) { mutableFloatStateOf(box.x * maxX) }
-    var y by remember(box.id) { mutableFloatStateOf(box.y * maxY) }
-    var flipped by remember(box.id) { mutableStateOf(false) }
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var dragY by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
+    var flipped by remember { mutableStateOf(false) }
     val flipNow by rememberUpdatedState({ beforeFlip(); flipped = !flipped })
     val turn by animateFloatAsState(if (flipped) 180f else 0f, spring(0.7f, 200f), label = "turn")
     val tilt by animateFloatAsState(if (dragging) 18f else 7f, label = "tilt")
 
-    val title = remember(box, flipped) { store.note(box.tnote).title.ifBlank { "Untitled" } }
-    val pageNum = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
-    val text = remember(box, flipped) { store.page(box.tnote, pageNum).text }
-    val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
+    fun restingY() = edit.lineY(box.anchor) + box.dy * density.density
 
+    val info = remember(box.id, flipped) {
+        val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
+        val text = store.page(box.tnote, page).text
+        val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
+        Info(store.note(box.tnote).title.ifBlank { "Untitled" }, page, text, number)
+    }
+    val length = words(box.word).size
     val ink = MaterialTheme.colorScheme.onSurface.toArgb()
     val accent = MaterialTheme.colorScheme.primary.toArgb()
-    val picture = remember(title, text, number, ink, h, areaH) {
-        val all = words(text).map { it.value }
-        val at = if (number > 0) number - 1 else 0
+    val picture = remember(info, ink) {
+        val all = words(info.text).map { it.value }
+        val at = info.number - 1
         fun part(from: Int, to: Int) =
             all.subList(from.coerceIn(0, all.size), to.coerceIn(0, all.size)).joinToString(" ")
-        val face = loadFaces(context)[1]
-        if (number > 0) lens(w, h, part(at - 8, at - 3), part(at - 3, at), box.word, part(at + 1, at + 4), part(at + 4, at + 9), face, ink, accent)
-        else lens(w, h, if (box.tpage == 0L) "Whole note" else "Page $pageNum", "", title, "", part(0, 6), face, ink, accent)
+        val face = edit.faces[1]
+        if (info.number > 0) lens(
+            w, h, part(at - 8, at - 3), part(at - 3, at), box.word,
+            part(at + length, at + length + 3), part(at + length + 3, at + length + 8), face, ink, accent
+        ) else lens(
+            w, h, if (box.tpage == 0L) "Whole note" else "Page ${info.page}",
+            "", info.title, "", part(0, 6), face, ink, accent
+        )
     }.asImageBitmap()
 
     val shape = RoundedCornerShape(18.dp)
     Box(
         Modifier
-            .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+            .offset {
+                tick() // moves with scrolling without rebuilding the box
+                if (dragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
+                else IntOffset((box.x * maxX).roundToInt(), restingY().roundToInt())
+            }
             .size(240.dp, 104.dp)
             .pointerInput(box.id) { detectTapGestures(onDoubleTap = { flipNow() }) }
-            .pointerInput(box.id, maxX, maxY) {
+            .pointerInput(box.id, maxX) {
                 detectDragGestures(
-                    onDragStart = { dragging = true },
+                    onDragStart = { dragX = box.x * maxX; dragY = restingY(); dragging = true },
                     onDragCancel = { dragging = false },
                     onDragEnd = {
+                        box.x = if (maxX > 0) dragX / maxX else 0f
+                        box.anchor = edit.anchorAt(dragY.roundToInt())
+                        box.dy = (dragY - edit.lineY(box.anchor)) / density.density
+                        store.moveBox(box)
                         dragging = false
-                        store.moveBox(box.id, if (maxX > 0) x / maxX else 0f, if (maxY > 0) y / maxY else 0f)
                     }
                 ) { change, d ->
                     change.consume()
-                    x = (x + d.x).coerceIn(0f, maxX)
-                    y = (y + d.y).coerceIn(0f, maxY)
+                    dragX = (dragX + d.x).coerceIn(0f, maxX)
+                    dragY = (dragY + d.y).coerceIn(0f, (edit.height - h).coerceAtLeast(0).toFloat())
                 }
             }
             .graphicsLayer { rotationY = turn; rotationX = tilt; cameraDistance = 14 * density.density }
     ) {
-        // Lower slab gives the box its thickness
         Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(MaterialTheme.colorScheme.primary, shape))
         Box(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
@@ -144,16 +164,19 @@ fun LinkCard(
         ) {
             if (turn <= 90f) Image(picture, "Linked text", Modifier.fillMaxSize())
             else Column(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                val where = if (box.tpage == 0L) "Whole note" else "Page $pageNum"
+                Text(info.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                val where = if (box.tpage == 0L) "Whole note" else "Page ${info.page}"
                 val which = when {
                     box.word.isEmpty() -> ""
-                    number == 0 -> " · word was removed"
-                    else -> " · ${ordinal(number)} word"
+                    info.number == 0 -> " · words were removed"
+                    length == 1 -> " · ${ordinal(info.number)} word"
+                    else -> " · ${ordinal(info.number)} to ${ordinal(info.number + length - 1)} word"
                 }
                 Text(where + which, maxLines = 1, style = MaterialTheme.typography.labelSmall)
                 Row {
-                    TextButton(onClick = { onOpen(pageNum, number) }) { Text("Open") }
+                    TextButton(onClick = {
+                        onOpen(info.page, if (info.number > 0) info.number * 10 + length else 0)
+                    }) { Text("Open") }
                     TextButton(onClick = onDelete) { Text("Remove") }
                 }
             }
@@ -161,40 +184,87 @@ fun LinkCard(
     }
 }
 
+private class PageView(context: Context) : TextView(context) {
+    var picked: ((Int, Int) -> Unit)? = null
+    override fun onSelectionChanged(start: Int, end: Int) {
+        super.onSelectionChanged(start, end)
+        if (end > start) picked?.invoke(start, end)
+    }
+}
+
+private class Choice(val uid: Long, val phrase: String, val index: Int)
+
 @Composable
-fun LinkPicker(store: NoteStore, onDismiss: () -> Unit, onPick: (Long, Long, String, Int) -> Unit) {
+fun LinkPicker(
+    store: NoteStore, faces: List<Typeface>,
+    onDismiss: () -> Unit, onPick: (Long, Long, String, Int) -> Unit
+) {
     var note by remember { mutableStateOf<Note?>(null) }
-    var page by remember { mutableIntStateOf(0) }
-    var query by remember { mutableStateOf("") }
+    var choice by remember { mutableStateOf<Choice?>(null) }
+    val notes = remember { store.list(false, "") }
+    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
 
-    @Composable
-    fun Choice(label: String, action: () -> Unit) =
-        Text(label, Modifier.fillMaxWidth().clickable(onClick = action).padding(12.dp))
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-        title = { Text(if (note == null) "Link to note" else if (page == 0) "Choose page" else "Choose word") },
-        text = {
-            val n = note
-            Column(Modifier.height(360.dp)) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.statusBarsPadding().navigationBarsPadding().padding(12.dp)) {
+                val n = note
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { if (n == null) onDismiss() else { note = null; choice = null } }) {
+                        Text(if (n == null) "Cancel" else "Back")
+                    }
+                    Text(
+                        n?.title?.ifBlank { "Untitled" } ?: "Choose a note",
+                        maxLines = 1, style = MaterialTheme.typography.titleLarge
+                    )
+                }
                 if (n == null) LazyColumn {
-                    items(store.list(false, "")) { item -> Choice(item.title.ifBlank { "Untitled" }) { note = item } }
-                } else if (page == 0) LazyColumn {
-                    item { Choice("Link the whole note") { onPick(n.id, 0, "", 0) } }
-                    items((1..store.pageCount(n.id)).toList()) { Choice("Page $it") { page = it } }
+                    items(notes) { item ->
+                        Text(
+                            item.title.ifBlank { "Untitled" },
+                            Modifier.fillMaxWidth().clickable { note = item }.padding(16.dp)
+                        )
+                    }
                 } else {
-                    val data = remember(page) { store.page(n.id, page) }
-                    val all = remember(page) { words(data.text).mapIndexed { i, m -> i + 1 to m.value } }
-                    OutlinedTextField(query, { query = it }, placeholder = { Text("Find a word") }, singleLine = true)
-                    LazyColumn {
-                        item { Choice("Link this whole page") { onPick(n.id, data.uid, "", 0) } }
-                        items(all.filter { it.second.contains(query, true) }) { (i, word) ->
-                            Choice("$i.  $word") { onPick(n.id, data.uid, word, i) }
+                    Text("Long-press a word to select it", style = MaterialTheme.typography.labelSmall)
+                    val count = remember(n.id) { store.pageCount(n.id) }
+                    LazyColumn(Modifier.weight(1f)) {
+                        items(count, key = { it }) { i ->
+                            val page = remember(n.id) { store.page(n.id, i + 1) }
+                            if (count > 1) Text("Page ${i + 1}", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.labelSmall)
+                            AndroidView(
+                                modifier = Modifier.fillMaxWidth(),
+                                factory = { context ->
+                                    PageView(context).apply {
+                                        textSize = 17f
+                                        typeface = faces[0]
+                                        setTextColor(ink)
+                                        setTextIsSelectable(true)
+                                        val styled = SpannableStringBuilder(page.text)
+                                        paint(styled, decode(page.spans, page.text.length, n.font), faces, 0, styled.length)
+                                        setText(styled, TextView.BufferType.SPANNABLE)
+                                        picked = { start, end ->
+                                            val all = words(page.text)
+                                            val hit = all.filter { it.range.last >= start && it.range.first < end }.take(8)
+                                            if (hit.isNotEmpty()) choice = Choice(
+                                                page.uid, hit.joinToString(" ") { it.value },
+                                                all.indexOfFirst { it.range.first == hit[0].range.first } + 1
+                                            )
+                                        }
+                                    }
+                                }
+                            )
                         }
+                    }
+                    choice?.let { c ->
+                        Button(onClick = { onPick(n.id, c.uid, c.phrase, c.index) }, Modifier.fillMaxWidth()) {
+                            Text("Link “${c.phrase}”", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    TextButton(onClick = { onPick(n.id, 0, "", 0) }, Modifier.fillMaxWidth()) {
+                        Text("Link whole note")
                     }
                 }
             }
         }
-    )
+    }
 }
