@@ -12,19 +12,25 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -38,7 +44,14 @@ private fun ordinal(n: Int) = "$n" + if (n % 100 in 11..13) "th" else when (n % 
     1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th"
 }
 
-// Sharp in the middle, smoothly blurred toward the edges
+// Box size in dp, shared by the editor and the PDF
+fun boxSize(isImage: Boolean, w: Float, h: Float, ratio: Float, areaDp: Float): Pair<Float, Float> {
+    val widest = areaDp.coerceIn(180f, 360f)
+    if (!isImage) return minOf(w, widest) to h
+    val wide = minOf(w, widest, 500f / ratio)
+    return wide to wide * ratio
+}
+
 private fun lens(
     w: Int, h: Int, above: String, left: String, word: String, right: String, below: String,
     face: Typeface, ink: Int, accent: Int
@@ -84,51 +97,98 @@ private fun lens(
 
 private class Info(val title: String, val page: Int, val text: String, val number: Int)
 
+private fun boxInfo(store: NoteStore, box: LinkBox): Info {
+    val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
+    val text = store.page(box.tnote, page).text
+    val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
+    return Info(store.note(box.tnote).title.ifBlank { "Untitled" }, page, text, number)
+}
+
+private fun picture(box: LinkBox, info: Info, face: Typeface, w: Int, h: Int, ink: Int, accent: Int): Bitmap {
+    val all = words(info.text).map { it.value }
+    val at = info.number - 1
+    val length = words(box.word).size
+    fun part(from: Int, to: Int) =
+        all.subList(from.coerceIn(0, all.size), to.coerceIn(0, all.size)).joinToString(" ")
+    return if (info.number > 0) lens(
+        w, h, part(at - 8, at - 3), part(at - 3, at), box.word,
+        part(at + length, at + length + 3), part(at + length + 3, at + length + 8), face, ink, accent
+    ) else lens(
+        w, h, if (box.tpage == 0L) "Whole note" else "Page ${info.page}",
+        "", info.title, "", part(0, 6), face, ink, accent
+    )
+}
+
+fun linkPicture(store: NoteStore, box: LinkBox, face: Typeface, w: Int, h: Int, ink: Int, accent: Int) =
+    picture(box, boxInfo(store, box), face, w, h, ink, accent)
+
+@Composable
+private fun Knob(label: String, modifier: Modifier) {
+    Box(
+        modifier.size(32.dp).background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+            .border(1.dp, MaterialTheme.colorScheme.primary, CircleShape),
+        contentAlignment = Alignment.Center
+    ) { Text(label) }
+}
+
 @Composable
 fun LinkCard(
     store: NoteStore, box: LinkBox, edit: RichEditText, tick: () -> Int, areaW: Int,
     beforeFlip: () -> Unit, onOpen: (Int, Int) -> Unit, onDelete: () -> Unit
 ) {
     val density = LocalDensity.current
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("boxes", Context.MODE_PRIVATE) }
-    var bw by remember { mutableFloatStateOf(prefs.getFloat("w${box.id}", 240f)) }
+    val isImage = box.tnote == 0L
+    val photo = remember(box.id) { if (isImage) loadImage(box.idx) else null }
+    val ratio = photo?.let { it.height.toFloat() / it.width } ?: 1f
+    var bw by remember { mutableFloatStateOf(prefs.getFloat("w${box.id}", if (isImage) 200f else 240f)) }
     var bh by remember { mutableFloatStateOf(prefs.getFloat("h${box.id}", 104f)) }
-    val widest = (areaW / density.density).coerceIn(180f, 360f)
-    val w = with(density) { minOf(bw, widest).dp.roundToPx() }
-    val h = with(density) { bh.dp.roundToPx() }
-    val maxX = (areaW - w).coerceAtLeast(0).toFloat()
+    var collapsed by remember { mutableStateOf(prefs.getBoolean("c${box.id}", false)) }
+    var controls by remember { mutableStateOf(false) }
     var dragX by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var flipped by remember { mutableStateOf(false) }
     val flipNow by rememberUpdatedState({ beforeFlip(); flipped = !flipped })
     val turn by animateFloatAsState(if (flipped) 180f else 0f, spring(0.7f, 200f), label = "turn")
-    val tilt by animateFloatAsState(if (dragging) 18f else 7f, label = "tilt")
+    val tilt by animateFloatAsState(if (isImage || collapsed) 0f else if (dragging) 18f else 7f, label = "tilt")
+
+    val (wide, tall) = boxSize(isImage, bw, bh, ratio, areaW / density.density)
+    val shownW = if (collapsed) 52f else wide
+    val shownH = if (collapsed) 36f else tall
+    val w = with(density) { wide.dp.roundToPx() }
+    val h = with(density) { tall.dp.roundToPx() }
+    val tab = with(density) { 52.dp.roundToPx() }
+    val maxX = (areaW - w).coerceAtLeast(0).toFloat()
 
     fun restingY() = edit.lineY(box.anchor) + box.dy * density.density
-
-    val info = remember(box.id, flipped) {
-        val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
-        val text = store.page(box.tnote, page).text
-        val number = if (box.word.isEmpty()) 0 else locate(text, box.word, box.idx)
-        Info(store.note(box.tnote).title.ifBlank { "Untitled" }, page, text, number)
+    fun shrink(value: Boolean) {
+        collapsed = value
+        flipped = false
+        controls = false
+        prefs.edit().putBoolean("c${box.id}", value).apply()
     }
-    val length = words(box.word).size
-    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-    val accent = MaterialTheme.colorScheme.primary.toArgb()
-    val shape = RoundedCornerShape(18.dp)
+
+    val shape = RoundedCornerShape(if (isImage) 12.dp else 18.dp)
 
     Box(
         Modifier
             .offset {
                 tick()
                 if (dragging) IntOffset(dragX.roundToInt(), dragY.roundToInt())
+                else if (collapsed) IntOffset(if (box.x < 0.5f) 0 else areaW - tab, restingY().roundToInt())
                 else IntOffset((box.x * maxX).roundToInt(), restingY().roundToInt())
             }
-            .size(minOf(bw, widest).dp, bh.dp)
-            .pointerInput(box.id) { detectTapGestures(onDoubleTap = { flipNow() }) }
-            .pointerInput(box.id, maxX, h) {
+            .size(shownW.dp, shownH.dp)
+            .pointerInput(box.id) {
+                detectTapGestures(
+                    onTap = { if (collapsed) shrink(false) else if (isImage) controls = !controls },
+                    onDoubleTap = { if (!collapsed && !isImage) flipNow() }
+                )
+            }
+            .pointerInput(box.id, maxX, h, collapsed) {
+                if (collapsed) return@pointerInput
                 detectDragGestures(
                     onDragStart = { dragX = box.x * maxX; dragY = restingY(); dragging = true },
                     onDragCancel = { dragging = false },
@@ -147,59 +207,72 @@ fun LinkCard(
             }
             .graphicsLayer { rotationY = turn; rotationX = tilt; cameraDistance = 14 * density.density }
     ) {
-        Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(MaterialTheme.colorScheme.primary, shape))
-        Box(
-            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
-                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+        if (collapsed) Box(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary, shape),
             contentAlignment = Alignment.Center
         ) {
-            if (turn <= 90f) {
-                val picture = remember(info, ink, w, h) {
-                    val all = words(info.text).map { it.value }
-                    val at = info.number - 1
-                    fun part(from: Int, to: Int) =
-                        all.subList(from.coerceIn(0, all.size), to.coerceIn(0, all.size)).joinToString(" ")
-                    val face = edit.faces[1]
-                    if (info.number > 0) lens(
-                        w, h, part(at - 8, at - 3), part(at - 3, at), box.word,
-                        part(at + length, at + length + 3), part(at + length + 3, at + length + 8), face, ink, accent
-                    ) else lens(
-                        w, h, if (box.tpage == 0L) "Whole note" else "Page ${info.page}",
-                        "", info.title, "", part(0, 6), face, ink, accent
-                    )
-                }.asImageBitmap()
-                Image(picture, "Linked text", Modifier.fillMaxSize())
-            } else Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
-                Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-                    Text(info.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    val where = if (box.tpage == 0L) "Whole note" else "Page ${info.page}"
-                    val which = when {
-                        box.word.isEmpty() -> ""
-                        info.number == 0 -> " · words were removed"
-                        length == 1 -> " · ${ordinal(info.number)} word"
-                        else -> " · ${ordinal(info.number)} to ${ordinal(info.number + length - 1)} word"
+            Text(if (isImage) "Pic" else "Link", color = MaterialTheme.colorScheme.onPrimary)
+        } else if (isImage) {
+            Box(Modifier.fillMaxSize().shadow(6.dp, shape).clip(shape).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                if (photo != null) Image(photo.asImageBitmap(), "Picture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+            if (controls) {
+                Knob("−", Modifier.align(Alignment.TopEnd).clickable { shrink(true) })
+                Knob("✕", Modifier.align(Alignment.TopStart).clickable { onDelete() })
+                Knob("⤡", Modifier.align(Alignment.BottomEnd).pointerInput(box.id) {
+                    detectDragGestures(onDragEnd = { prefs.edit().putFloat("w${box.id}", bw).apply() }) { change, d ->
+                        change.consume()
+                        bw = (bw + d.x / density.density).coerceIn(80f, 360f)
                     }
-                    Text(where + which, maxLines = 1, style = MaterialTheme.typography.labelSmall)
-                    Row {
-                        TextButton(onClick = {
-                            onOpen(info.page, if (info.number > 0) info.number * 10 + length else 0)
-                        }) { Text("Open") }
-                        TextButton(onClick = onDelete) { Text("Remove") }
-                    }
-                }
-                Text(
-                    "⤡",
-                    Modifier.align(Alignment.BottomEnd).size(36.dp).pointerInput(box.id) {
-                        detectDragGestures(onDragEnd = {
-                            prefs.edit().putFloat("w${box.id}", bw).putFloat("h${box.id}", bh).apply()
-                        }) { change, d ->
-                            change.consume()
-                            bw = (bw + d.x / density.density).coerceIn(180f, 360f)
-                            bh = (bh + d.y / density.density).coerceIn(104f, 300f)
+                })
+            }
+        } else {
+            val info = remember(box.id, flipped) { boxInfo(store, box) }
+            val length = words(box.word).size
+            val ink = MaterialTheme.colorScheme.onSurface.toArgb()
+            val accent = MaterialTheme.colorScheme.primary.toArgb()
+            Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(MaterialTheme.colorScheme.primary, shape))
+            Box(
+                Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (turn <= 90f) {
+                    val image = remember(info, ink, w, h) { picture(box, info, edit.faces[1], w, h, ink, accent) }
+                    Image(image.asImageBitmap(), "Linked text", Modifier.fillMaxSize())
+                } else Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        Text(info.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                        val where = if (box.tpage == 0L) "Whole note" else "Page ${info.page}"
+                        val which = when {
+                            box.word.isEmpty() -> ""
+                            info.number == 0 -> " · words were removed"
+                            length == 1 -> " · ${ordinal(info.number)} word"
+                            else -> " · ${ordinal(info.number)} to ${ordinal(info.number + length - 1)} word"
                         }
-                    },
-                    style = MaterialTheme.typography.titleLarge
-                )
+                        Text(where + which, maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            TextButton(onClick = {
+                                onOpen(info.page, if (info.number > 0) info.number * 10 + length else 0)
+                            }) { Text("Open") }
+                            TextButton(onClick = { shrink(true) }) { Text("Shrink") }
+                            TextButton(onClick = onDelete) { Text("Remove") }
+                        }
+                    }
+                    Text(
+                        "⤡",
+                        Modifier.align(Alignment.BottomEnd).size(36.dp).pointerInput(box.id) {
+                            detectDragGestures(onDragEnd = {
+                                prefs.edit().putFloat("w${box.id}", bw).putFloat("h${box.id}", bh).apply()
+                            }) { change, d ->
+                                change.consume()
+                                bw = (bw + d.x / density.density).coerceIn(180f, 360f)
+                                bh = (bh + d.y / density.density).coerceIn(104f, 300f)
+                            }
+                        },
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                }
             }
         }
     }
