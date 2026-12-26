@@ -4,6 +4,7 @@ package com.marmalade
 
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,7 +32,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import java.text.DateFormat
 import java.util.Date
 
-// Swipe or tap to hide and show a bar
 @Composable
 private fun Handle(hideDirection: Float, set: (Boolean) -> Unit, toggle: () -> Unit) {
     Box(
@@ -75,14 +75,19 @@ fun Editor(
     var boxes by remember { mutableStateOf(emptyList<LinkBox>()) }
     var tick by remember { mutableIntStateOf(0) }
     var menu by remember { mutableStateOf(false) }
+    var boxMenu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf("") }
     var picking by remember { mutableStateOf(false) }
     var naming by remember { mutableStateOf(false) }
     var dirty by remember { mutableStateOf(false) }
+    var finding by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var replacement by remember { mutableStateOf("") }
     var hideTop by remember { mutableStateOf(prefs.getBoolean("hideTop", false)) }
     var hideBottom by remember { mutableStateOf(prefs.getBoolean("hideBottom", false)) }
     val edit = remember { RichEditText(context).apply { current = start.font } }
 
+    fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     fun setTop(v: Boolean) { hideTop = v; prefs.edit().putBoolean("hideTop", v).apply() }
     fun setBottom(v: Boolean) { hideBottom = v; prefs.edit().putBoolean("hideBottom", v).apply() }
     fun measure() {
@@ -116,7 +121,50 @@ fun Editor(
         onClose()
     }
     fun act(action: () -> Unit) { action(); fmt = edit.current }
-    val share = rememberShare(store, id, { save() }, { edit.insertImage(it) })
+
+    fun findNext() {
+        if (query.isEmpty()) return
+        save()
+        val from = maxOf(edit.selectionStart, edit.selectionEnd).coerceAtLeast(0)
+        for (step in 0..count) {
+            val n = (page - 1 + step) % count + 1
+            val text = if (step == 0) edit.text.toString() else store.page(id, n).text
+            val at = text.indexOf(query, if (step == 0) from else 0, true)
+            if (at >= 0) {
+                if (n != page) go(n)
+                edit.select(at, at + query.length)
+                return
+            }
+        }
+        toast("Not found")
+    }
+
+    fun replaceEverywhere() {
+        if (query.isEmpty()) return
+        save()
+        var done = 0
+        var skipped = 0
+        for (n in 1..count) {
+            val p = store.page(id, n)
+            val result = replaceAll(p.text, decode(p.spans, p.text.length, start.font), query, replacement)
+            if (result.hits.isEmpty()) continue
+            if (result.text.length > MAX_CHARS) { skipped++; continue }
+            store.save(id, title, n, result.text, encodeFormats(result.formats))
+            store.boxes(p.uid).forEach { box ->
+                box.anchor += result.hits.count { it + query.length <= box.anchor } * (replacement.length - query.length)
+                store.moveBox(box)
+            }
+            done += result.hits.size
+        }
+        show()
+        toast("Replaced $done" + if (skipped > 0) ". $skipped full pages skipped" else "")
+    }
+
+    val share = rememberShare(store, id, { save() }, { edit.width }) { image ->
+        save()
+        store.addBox(id, uid, 0, 0, "", image, edit.anchorAt(40))
+        boxes = store.boxes(uid)
+    }
 
     remember {
         edit.changed = { later(); tick++ }
@@ -132,7 +180,7 @@ fun Editor(
     LaunchedEffect(Unit) { if (target.word > 0) edit.jumpTo(target.word) }
     DisposableEffect(Unit) { onDispose { edit.removeCallbacks(saver) } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
-    BackHandler { close() }
+    BackHandler { if (finding) finding = false else close() }
 
     val ink = MaterialTheme.colorScheme.onSurface.toArgb()
 
@@ -152,15 +200,15 @@ fun Editor(
                             @Composable
                             fun item(label: String, action: () -> Unit) =
                                 DropdownMenuItem({ Text(label) }, { menu = false; action() })
+                            item("Find and replace") { finding = true }
                             item(if (pinned) "Unpin" else "Pin") { pinned = !pinned; store.pin(id, pinned) }
                             item("Folder") { naming = true }
                             item("Change color") { color = (color + 1) % NOTE_COLORS.size; store.setColor(id, color) }
-                            item("Add image") { share("image") }
                             item("Export Marmalade file") { share("json") }
                             item("Export PDF") { share("pdf") }
                             item("Share as text") {
                                 save()
-                                val all = (1..count).joinToString("\n\n") { store.page(id, it).text }
+                                val all = (1..count).joinToString("\n\n") { store.page(id, it).text }.replace("\uFFFC", "")
                                 val send = Intent(Intent.ACTION_SEND).setType("text/plain")
                                     .putExtra(Intent.EXTRA_TEXT, "$title\n\n$all".take(100_000))
                                 context.startActivity(Intent.createChooser(send, "Share note"))
@@ -187,6 +235,19 @@ fun Editor(
             }
             Handle(-1f, { setTop(it) }) { setTop(!hideTop) }
 
+            if (finding) Column(Modifier.padding(horizontal = 12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(query, { query = it }, Modifier.weight(1f), placeholder = { Text("Find") }, singleLine = true)
+                    OutlinedTextField(replacement, { replacement = it }, Modifier.weight(1f), placeholder = { Text("Replace") }, singleLine = true)
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    TextButton({ findNext() }) { Text("Next") }
+                    TextButton({ edit.swap(query, replacement); findNext() }) { Text("Replace") }
+                    TextButton({ replaceEverywhere() }) { Text("Replace all") }
+                    TextButton({ finding = false }) { Text("Close") }
+                }
+            }
+
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
                 val w = constraints.maxWidth
                 AndroidView(
@@ -206,7 +267,12 @@ fun Editor(
                                     if (word > 0) edit.jumpTo(word)
                                 } else onFollow(page, Target(box.tnote, n, word))
                             },
-                            onDelete = { save(); store.deleteBox(box.id); boxes = store.boxes(uid) }
+                            onDelete = {
+                                save()
+                                store.deleteBox(box.id)
+                                boxes = store.boxes(uid)
+                                cleanImages(context, store)
+                            }
                         )
                     }
                 }
@@ -218,7 +284,13 @@ fun Editor(
                     Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
                     Arrangement.spacedBy(6.dp), Alignment.CenterVertically
                 ) {
-                    AssistChip({ save(); picking = true }, { Text("＋ Box") })
+                    Box {
+                        AssistChip({ boxMenu = true }, { Text("＋ Box") })
+                        DropdownMenu(boxMenu, { boxMenu = false }) {
+                            DropdownMenuItem({ Text("Link") }, { boxMenu = false; save(); picking = true })
+                            DropdownMenuItem({ Text("Image") }, { boxMenu = false; share("image") })
+                        }
+                    }
                     SLOT_NAMES.forEachIndexed { i, name ->
                         FilterChip(fmt and FONT_MASK == i, { act { edit.style(FONT_MASK, i) } }, { Text(name) })
                     }
