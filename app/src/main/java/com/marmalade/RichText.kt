@@ -1,5 +1,6 @@
 package com.marmalade
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
 import android.text.*
@@ -44,6 +45,8 @@ private class Look(val face: Typeface, val f: Int) : MetricAffectingSpan(), Mine
 
 private class Mark(color: Int) : BackgroundColorSpan(color), Mine
 
+private class Picture(d: android.graphics.drawable.Drawable) : android.text.style.ImageSpan(d), Mine
+
 fun decode(spans: String, length: Int, defaultFont: Int): MutableList<Int> {
     val out = ArrayList<Int>(length)
     spans.split(';').filter { it.isNotEmpty() }.forEach {
@@ -55,7 +58,38 @@ fun decode(spans: String, length: Int, defaultFont: Int): MutableList<Int> {
     return out
 }
 
-// Styles one range. Spans never cross a line break, so one line can be redrawn alone.
+fun encodeFormats(formats: List<Int>) = buildString {
+    var start = 0
+    for (i in 1..formats.size) {
+        if (i == formats.size || formats[i] != formats[start]) {
+            append("${i - start}:${formats[start]};")
+            start = i
+        }
+    }
+}
+
+class Replaced(val text: String, val formats: List<Int>, val hits: List<Int>)
+
+fun replaceAll(text: String, formats: List<Int>, find: String, value: String): Replaced {
+    val out = StringBuilder()
+    val styles = ArrayList<Int>()
+    val hits = ArrayList<Int>()
+    var i = 0
+    while (true) {
+        val at = text.indexOf(find, i, true)
+        if (at < 0) break
+        out.append(text.substring(i, at))
+        styles.addAll(formats.subList(i, at))
+        out.append(value)
+        repeat(value.length) { styles.add(formats[at]) }
+        hits.add(at)
+        i = at + find.length
+    }
+    out.append(text.substring(i))
+    styles.addAll(formats.subList(i, formats.size))
+    return Replaced(out.toString(), styles, hits)
+}
+
 fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to: Int) {
     e.getSpans(from, to, Mine::class.java).forEach { e.removeSpan(it) }
     var a = from
@@ -74,18 +108,21 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
     }
 }
 
-private class Picture(d: android.graphics.drawable.Drawable) : android.text.style.ImageSpan(d), Mine
-
 private data class Snap(val text: String, val formats: List<Int>, val cursor: Int)
 
 class RichEditText(context: Context) : EditText(context) {
+    companion object {
+        var clipText = ""
+        var clipFormats = listOf<Int>()
+    }
+
     val faces = loadFaces(context)
-    private val formats = ArrayList<Int>() // one style per character
+    private val formats = ArrayList<Int>()
     private val undos = ArrayList<Snap>()
     private val redos = ArrayList<Snap>()
     private var loading = false
     private var lastSnap = 0L
-    var current = 0 // style for the next typed text
+    var current = 0
     var changed: () -> Unit = {}
     var edited: (at: Int, removed: Int, added: Int) -> Unit = { _, _, _ -> }
     var moved: (() -> Unit)? = null
@@ -133,6 +170,30 @@ class RichEditText(context: Context) : EditText(context) {
                 changed()
             }
         })
+    }
+
+    // Keeps formatting and pictures when copying inside the app
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        val a = minOf(selectionStart, selectionEnd).coerceAtLeast(0)
+        val b = maxOf(selectionStart, selectionEnd).coerceAtLeast(0)
+        if ((id == android.R.id.copy || id == android.R.id.cut) && b > a) {
+            clipText = text.toString().substring(a, b)
+            clipFormats = formats.subList(a, b).toList()
+        }
+        if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+            val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+            val pasted = clip?.getItemAt(0)?.coerceToText(context)?.toString()
+            if (clipText.isNotEmpty() && pasted == clipText && length() - (b - a) + clipText.length <= MAX_CHARS) {
+                remember()
+                editableText.replace(a, b, clipText)
+                clipFormats.forEachIndexed { i, f -> formats[a + i] = f }
+                redraw(a, a + clipText.length)
+                setSelection(a + clipText.length)
+                changed()
+                return true
+            }
+        }
+        return super.onTextContextMenuItem(id)
     }
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
@@ -195,15 +256,7 @@ class RichEditText(context: Context) : EditText(context) {
         loading = false
     }
 
-    fun encode() = buildString {
-        var start = 0
-        for (i in 1..formats.size) {
-            if (i == formats.size || formats[i] != formats[start]) {
-                append("${i - start}:${formats[start]};")
-                start = i
-            }
-        }
-    }
+    fun encode() = encodeFormats(formats)
 
     fun style(mask: Int, value: Int) {
         current = (current and mask.inv()) or value
@@ -229,14 +282,29 @@ class RichEditText(context: Context) : EditText(context) {
         val b = maxOf(selectionStart, selectionEnd).coerceAtLeast(0)
         editableText.replace(a, b, value)
     }
-    
-    fun insertImage(image: Int) {
-        if (length() + 2 > MAX_CHARS) return
-        val old = current
-        current = old or (image shl 9)
-        insert("\uFFFC")
-        current = old
-        insert("\n")
+
+    fun select(a: Int, b: Int) {
+        post {
+            if (b <= length()) {
+                requestFocus()
+                setSelection(a, b)
+                bringPointIntoView(a)
+            }
+        }
+    }
+
+    // Replaces the selected match, keeping its style
+    fun swap(find: String, value: String) {
+        val a = minOf(selectionStart, selectionEnd)
+        val b = maxOf(selectionStart, selectionEnd)
+        if (a < 0 || !text.toString().substring(a, b).equals(find, true)) return
+        if (length() - (b - a) + value.length > MAX_CHARS) return
+        val style = formats[a]
+        editableText.replace(a, b, value)
+        for (i in a until a + value.length) formats[i] = style
+        redraw(a, a + value.length)
+        setSelection(a + value.length)
+        changed()
     }
 
     fun check() {
@@ -250,7 +318,6 @@ class RichEditText(context: Context) : EditText(context) {
         }
     }
 
-    // Screen position of the line holding a character
     fun lineY(anchor: Int): Int {
         val l = layout ?: return 0
         return l.getLineTop(l.getLineForOffset(anchor.coerceIn(0, length()))) + totalPaddingTop - scrollY
@@ -275,7 +342,6 @@ private val WORD = Regex("[\\p{L}\\p{M}\\p{N}]+(['’\\-][\\p{L}\\p{M}\\p{N}]+)*
 
 fun words(s: String) = WORD.findAll(s).toList()
 
-// Finds the linked words again, even if text before them was edited
 fun locate(text: String, phrase: String, old: Int): Int {
     val all = words(text).map { it.value }
     val find = words(phrase).map { it.value }
@@ -283,4 +349,4 @@ fun locate(text: String, phrase: String, old: Int): Int {
     return (0..all.size - find.size)
         .filter { all.subList(it, it + find.size) == find }
         .minByOrNull { kotlin.math.abs(it + 1 - old) }?.plus(1) ?: 0
-} 
+}
