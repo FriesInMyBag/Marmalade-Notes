@@ -54,11 +54,12 @@ fun Home(store: NoteStore, onOpen: (Long) -> Unit, onSettings: () -> Unit) {
             ) {
                 Text(if (trash) "Trash" else "Marmalade", color = Color(0xFF1F1A17), style = MaterialTheme.typography.headlineSmall)
                 Text("${notes.size} notes", color = Color(0xFF1F1A17), style = MaterialTheme.typography.labelSmall)
-                Row {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
                     val ink = ButtonDefaults.textButtonColors(contentColor = Color(0xFF1F1A17))
                     TextButton({ grid = !grid }, colors = ink) { Text(if (grid) "List" else "Grid") }
                     TextButton({ trash = !trash }, colors = ink) { Text(if (trash) "Notes" else "Trash") }
                     TextButton(onSettings, colors = ink) { Text("Fonts") }
+                    BackupButton(store, ink)
                     ImportButton(store, ink, version) { version++ }
                 }
             }
@@ -89,7 +90,7 @@ fun Home(store: NoteStore, onOpen: (Long) -> Unit, onSettings: () -> Unit) {
                         Column(Modifier.padding(16.dp)) {
                             if (n.pinned) Text("★ PINNED", style = MaterialTheme.typography.labelSmall)
                             Text(n.title.ifBlank { "Untitled" }, style = MaterialTheme.typography.titleMedium)
-                            Text(n.preview, maxLines = 5, overflow = TextOverflow.Ellipsis)
+                            Text(n.preview.replace("\uFFFC", "").trim(), maxLines = 5, overflow = TextOverflow.Ellipsis)
                             if (n.folder.isNotEmpty()) Text("# ${n.folder}", style = MaterialTheme.typography.labelSmall)
                             if (trash) Column {
                                 TextButton(onClick = { store.trash(n.id, false); version++ }) { Text("Restore") }
