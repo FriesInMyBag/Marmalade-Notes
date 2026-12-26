@@ -7,11 +7,14 @@ import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.text.*
 import android.util.Base64
+import android.util.TypedValue
+import android.view.View
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,14 +22,15 @@ import java.io.File
 import kotlin.random.Random
 
 var imageDir: File? = null
-private var imageWidth = 0 // 0 = screen width
 private val cache = android.util.LruCache<Int, Bitmap>(8)
 
+fun loadImage(id: Int): Bitmap? =
+    cache.get(id) ?: BitmapFactory.decodeFile(File(imageDir, "$id.jpg").path)?.also { cache.put(id, it) }
+
 fun imageSpanDrawable(id: Int): BitmapDrawable? {
-    val bitmap = cache.get(id) ?: BitmapFactory.decodeFile(File(imageDir, "$id.jpg").path)
-        ?.also { cache.put(id, it) } ?: return null
+    val bitmap = loadImage(id) ?: return null
     val res = android.content.res.Resources.getSystem()
-    val max = if (imageWidth > 0) imageWidth else res.displayMetrics.widthPixels - 96
+    val max = res.displayMetrics.widthPixels - 96
     val scale = minOf(max.toFloat() / bitmap.width, max * 1.3f / bitmap.height)
     return BitmapDrawable(res, bitmap).apply {
         setBounds(0, 0, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt())
@@ -57,12 +61,19 @@ private fun addImage(context: Context, uri: Uri): Int {
 private fun imagesIn(spans: String) =
     spans.split(';').filter { it.isNotEmpty() }.map { it.substringAfter(':').toInt() shr 9 }.filter { it > 0 }
 
-// Erases images that no page uses anymore
+private fun numbers(store: NoteStore, sql: String): List<Long> =
+    store.readableDatabase.rawQuery(sql, null).use {
+        buildList { while (it.moveToNext()) add(it.getLong(0)) }
+    }
+
+// Erases pictures and box settings that nothing uses anymore
 fun cleanImages(context: Context, store: NoteStore) {
     val used = HashSet<Int>()
     store.readableDatabase.rawQuery("SELECT spans FROM pages", null).use {
         while (it.moveToNext()) used.addAll(imagesIn(it.getString(0)))
     }
+    numbers(store, "SELECT idx FROM boxes WHERE tnote = 0").forEach { used.add(it.toInt()) }
+    RichEditText.clipFormats.forEach { used.add(it shr 9) }
     File(context.filesDir, "images").listFiles()?.forEach {
         val id = it.nameWithoutExtension.toIntOrNull()
         if (id != null && id !in used) {
@@ -71,13 +82,24 @@ fun cleanImages(context: Context, store: NoteStore) {
             cache.remove(id)
         }
     }
+    val alive = numbers(store, "SELECT id FROM boxes").toHashSet()
+    val prefs = context.getSharedPreferences("boxes", Context.MODE_PRIVATE)
+    val edit = prefs.edit()
+    prefs.all.keys.filter { it.drop(1).toLongOrNull() !in alive }.forEach { edit.remove(it) }
+    edit.apply()
 }
 
-private fun toJson(context: Context, store: NoteStore, root: Long, linked: Boolean): String {
+private fun toJson(context: Context, store: NoteStore, start: List<Long>, follow: Boolean): String {
     val prefs = context.getSharedPreferences("boxes", Context.MODE_PRIVATE)
-    val queue = mutableListOf(root)
+    imageDir = File(context.filesDir, "images")
+    val queue = start.toMutableList()
     val notes = JSONArray()
     val images = JSONObject()
+    fun addPicture(id: Int) {
+        val f = File(imageDir, "$id.jpg")
+        if (f.exists()) images.put("$id", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+    }
+    val trashed = numbers(store, "SELECT id FROM notes WHERE trashed = 1").toHashSet()
     var i = 0
     while (i < queue.size) {
         val id = queue[i++]
@@ -85,24 +107,24 @@ private fun toJson(context: Context, store: NoteStore, root: Long, linked: Boole
         val pages = JSONArray()
         for (num in 1..store.pageCount(id)) {
             val p = store.page(id, num)
-            imagesIn(p.spans).forEach {
-                val f = File(imageDir, "$it.jpg")
-                if (f.exists()) images.put("$it", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
-            }
+            imagesIn(p.spans).forEach { addPicture(it) }
             val boxes = JSONArray()
             store.boxes(p.uid).forEach { b ->
-                if (b.tnote == root || (linked && store.exists(b.tnote))) {
-                    if (b.tnote !in queue) queue.add(b.tnote)
-                    boxes.put(JSONObject().put("x", b.x.toDouble()).put("anchor", b.anchor).put("dy", b.dy.toDouble())
-                        .put("tnote", b.tnote).put("tpage", b.tpage.toString()).put("word", b.word).put("idx", b.idx)
-                        .put("w", prefs.getFloat("w${b.id}", 240f).toDouble())
-                        .put("h", prefs.getFloat("h${b.id}", 104f).toDouble()))
+                if (b.tnote == 0L) addPicture(b.idx)
+                else if (b.tnote !in queue) {
+                    if (follow && store.exists(b.tnote)) queue.add(b.tnote) else return@forEach
                 }
+                boxes.put(JSONObject().put("x", b.x.toDouble()).put("anchor", b.anchor).put("dy", b.dy.toDouble())
+                    .put("tnote", b.tnote).put("tpage", b.tpage.toString()).put("word", b.word).put("idx", b.idx)
+                    .put("w", prefs.getFloat("w${b.id}", if (b.tnote == 0L) 200f else 240f).toDouble())
+                    .put("h", prefs.getFloat("h${b.id}", 104f).toDouble())
+                    .put("collapsed", prefs.getBoolean("c${b.id}", false)))
             }
             pages.put(JSONObject().put("uid", p.uid.toString()).put("text", p.text).put("spans", p.spans).put("boxes", boxes))
         }
         notes.put(JSONObject().put("id", id).put("title", n.title).put("font", n.font)
-            .put("color", n.color).put("folder", n.folder).put("pages", pages))
+            .put("color", n.color).put("folder", n.folder).put("pinned", n.pinned)
+            .put("trashed", id in trashed).put("pages", pages))
     }
     return JSONObject().put("app", "marmalade").put("notes", notes).put("images", images).toString()
 }
@@ -132,6 +154,8 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
             db.execSQL("UPDATE notes SET font = ? WHERE id = ?", arrayOf(n.getInt("font").coerceIn(0, 2), id))
             store.setFolder(id, n.getString("folder").take(30))
             store.setColor(id, n.getInt("color").coerceIn(0, NOTE_COLORS.lastIndex))
+            store.pin(id, n.optBoolean("pinned"))
+            store.trash(id, n.optBoolean("trashed"))
             val pages = n.getJSONArray("pages")
             for (j in 0 until minOf(pages.length(), MAX_PAGES)) {
                 if (j > 0) store.addPage(id)
@@ -155,15 +179,18 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
                 val uid = store.page(id, j + 1).uid
                 for (k in 0 until boxes.length()) {
                     val b = boxes.getJSONObject(k)
-                    val target = noteMap[b.getLong("tnote")] ?: continue
+                    val isImage = b.getLong("tnote") == 0L
+                    val target = if (isImage) 0L else noteMap[b.getLong("tnote")] ?: continue
+                    val idx = if (isImage) imageMap[b.getInt("idx")] ?: continue else b.getInt("idx")
                     store.addBox(id, uid, target, pageMap[b.getString("tpage")] ?: 0L,
-                        b.getString("word"), b.getInt("idx"), b.getInt("anchor"))
+                        b.getString("word"), idx, b.getInt("anchor"))
                     val made = store.boxes(uid).maxByOrNull { it.id }!!
                     made.x = b.getDouble("x").toFloat().coerceIn(0f, 1f)
                     made.dy = b.getDouble("dy").toFloat()
                     store.moveBox(made)
-                    prefs.putFloat("w${made.id}", b.getDouble("w").toFloat().coerceIn(180f, 360f))
+                    prefs.putFloat("w${made.id}", b.getDouble("w").toFloat().coerceIn(if (isImage) 80f else 180f, 360f))
                     prefs.putFloat("h${made.id}", b.getDouble("h").toFloat().coerceIn(104f, 300f))
+                    prefs.putBoolean("c${made.id}", b.optBoolean("collapsed"))
                 }
             }
         }
@@ -174,40 +201,109 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
     }
 }
 
-private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri) {
+private class PdfColors(val back: Int, val ink: Int, val card: Int, val accent: Int)
+
+private class Placed(val box: LinkBox, val rect: RectF, val collapsed: Boolean, val photo: Bitmap?)
+
+// Draws each note page the way the editor shows it
+private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, width: Int, c: PdfColors) {
     val faces = loadFaces(context)
     val note = store.note(id)
+    val prefs = context.getSharedPreferences("boxes", Context.MODE_PRIVATE)
+    val metrics = context.resources.displayMetrics
+    val d = metrics.density
+    fun sp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, metrics)
+    val pad = 16 * d
+    val count = store.pageCount(id)
     val pdf = PdfDocument()
-    var number = 0
-    imageWidth = 515
     try {
-        for (num in 1..store.pageCount(id)) {
+        for (num in 1..count) {
             val p = store.page(id, num)
-            val text = SpannableStringBuilder(p.text)
-            paint(text, decode(p.spans, p.text.length, note.font), faces, 0, text.length)
-            if (num == 1) text.insert(0, "${note.title.ifBlank { "Untitled" }}\n\n")
-            store.boxes(p.uid).forEach {
-                val where = if (it.tpage == 0L) "" else ", page ${store.pageNum(it.tpage)}"
-                text.append("\n→ ${store.note(it.tnote).title.ifBlank { "Untitled" }}$where ${it.word}")
+            val view = RichEditText(context)
+            view.load(p.text, p.spans, note.font)
+            view.hint = ""
+            view.setTextColor(c.ink)
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            view.layout(0, 0, width, view.measuredHeight)
+
+            val titleInk = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces[1]; textSize = sp(24f); color = c.ink }
+            val small = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces[2]; textSize = sp(11f); color = c.ink }
+            val name = note.title.ifBlank { "Untitled" }
+            val title = StaticLayout.Builder.obtain(name, 0, name.length, titleInk, (width - 2 * pad).toInt()).build()
+            val header = pad + title.height + 32 * d
+
+            val placed = store.boxes(p.uid).map { b ->
+                val photo = if (b.tnote == 0L) loadImage(b.idx) else null
+                val ratio = photo?.let { it.height.toFloat() / it.width } ?: 1f
+                val (wide, tall) = boxSize(
+                    b.tnote == 0L, prefs.getFloat("w${b.id}", if (b.tnote == 0L) 200f else 240f),
+                    prefs.getFloat("h${b.id}", 104f), ratio, width / d
+                )
+                val collapsed = prefs.getBoolean("c${b.id}", false)
+                val w = (if (collapsed) 52f else wide) * d
+                val h = (if (collapsed) 36f else tall) * d
+                val x = if (collapsed) (if (b.x < 0.5f) 0f else width - w)
+                else b.x * (width - wide * d).coerceAtLeast(0f)
+                val y = (view.lineY(b.anchor) + b.dy * d).coerceAtLeast(0f)
+                Placed(b, RectF(x, y, x + w, y + h), collapsed, photo)
             }
-            val ink = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 12f; typeface = faces[0]; color = Color.BLACK }
-            val layout = StaticLayout.Builder.obtain(text, 0, text.length, ink, 515).build()
-            var line = 0
-            while (line < layout.lineCount) {
-                val top = layout.getLineTop(line)
-                var end = line + 1
-                while (end < layout.lineCount && layout.getLineBottom(end) - top <= 762) end++
-                val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, ++number).create())
-                page.canvas.translate(40f, 40f - top)
-                page.canvas.clipRect(0, top, 515, layout.getLineBottom(end - 1))
-                layout.draw(page.canvas)
-                pdf.finishPage(page)
-                line = end
+
+            val bottom = maxOf(view.height.toFloat(), placed.maxOfOrNull { it.rect.bottom } ?: 0f)
+            val total = maxOf(header + bottom + pad, width * 1.6f)
+            val scale = minOf(595f / width, 14400f / total)
+            val page = pdf.startPage(
+                PdfDocument.PageInfo.Builder((width * scale).toInt(), (total * scale).toInt(), num).create()
+            )
+            val canvas = page.canvas
+            canvas.drawColor(c.back)
+            canvas.scale(scale, scale)
+
+            canvas.save()
+            canvas.translate(pad, pad)
+            title.draw(canvas)
+            canvas.restore()
+            canvas.drawText("Page $num / $count · ${words(p.text).size} words", pad, header - 10 * d, small)
+            canvas.translate(0f, header)
+            view.draw(canvas)
+
+            val brush = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            placed.forEach {
+                val r = it.rect
+                val isImage = it.box.tnote == 0L
+                val radius = (if (isImage) 12 else 18) * d
+                brush.style = Paint.Style.FILL
+                brush.color = c.accent
+                if (!isImage && !it.collapsed) {
+                    canvas.drawRoundRect(RectF(r).apply { offset(0f, 5 * d) }, radius, radius, brush)
+                }
+                if (!it.collapsed) brush.color = c.card
+                canvas.drawRoundRect(r, radius, radius, brush)
+                brush.color = Color.BLACK
+                if (it.collapsed) {
+                    canvas.drawText(if (isImage) "Pic" else "Link", r.left + 12 * d, r.centerY() + 4 * d, small)
+                } else if (isImage) {
+                    it.photo?.let { photo ->
+                        canvas.save()
+                        canvas.clipPath(Path().apply { addRoundRect(r, radius, radius, Path.Direction.CW) })
+                        canvas.drawBitmap(photo, null, r, brush)
+                        canvas.restore()
+                    }
+                } else {
+                    val image = linkPicture(store, it.box, faces[1], r.width().toInt(), r.height().toInt(), c.ink, c.accent)
+                    canvas.drawBitmap(image, null, r, brush)
+                    brush.style = Paint.Style.STROKE
+                    brush.strokeWidth = d
+                    brush.color = c.accent
+                    canvas.drawRoundRect(r, radius, radius, brush)
+                }
             }
+            pdf.finishPage(page)
         }
         context.contentResolver.openOutputStream(uri)!!.use { pdf.writeTo(it) }
     } finally {
-        imageWidth = 0
         pdf.close()
     }
 }
@@ -218,22 +314,29 @@ private fun attempt(context: Context, ok: String, action: () -> Unit) {
 }
 
 @Composable
-fun rememberShare(store: NoteStore, id: Long, save: () -> Unit, onImage: (Int) -> Unit): (String) -> Unit {
+fun rememberShare(
+    store: NoteStore, id: Long, save: () -> Unit, width: () -> Int, onImage: (Int) -> Unit
+): (String) -> Unit {
     val context = LocalContext.current
     var linked by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
+    val colors = PdfColors(
+        scheme.background.toArgb(), scheme.onSurface.toArgb(),
+        scheme.surfaceVariant.toArgb(), scheme.primary.toArgb()
+    )
     val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) attempt(context, "Image added") { onImage(addImage(context, uri)) }
     }
     val json = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) attempt(context, "Saved") {
             save()
-            val data = toJson(context, store, id, linked)
+            val data = toJson(context, store, listOf(id), linked)
             context.contentResolver.openOutputStream(uri)!!.use { it.write(data.toByteArray()) }
         }
     }
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) attempt(context, "PDF saved") { save(); writePdf(context, store, id, uri) }
+        if (uri != null) attempt(context, "PDF saved") { save(); writePdf(context, store, id, uri, width(), colors) }
     }
     val name = store.note(id).title.ifBlank { "note" }
     if (asking) AlertDialog(
@@ -250,6 +353,18 @@ fun rememberShare(store: NoteStore, id: Long, save: () -> Unit, onImage: (Int) -
             else -> pdf.launch("$name.pdf")
         }
     }
+}
+
+@Composable
+fun BackupButton(store: NoteStore, colors: ButtonColors) {
+    val context = LocalContext.current
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) attempt(context, "Backup saved") {
+            val data = toJson(context, store, numbers(store, "SELECT id FROM notes ORDER BY updated"), false)
+            context.contentResolver.openOutputStream(uri)!!.use { it.write(data.toByteArray()) }
+        }
+    }
+    TextButton({ save.launch("marmalade-backup.json") }, colors = colors) { Text("Back up all") }
 }
 
 @Composable
