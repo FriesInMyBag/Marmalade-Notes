@@ -2,11 +2,18 @@ package com.marmalade
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.*
 import android.text.style.BackgroundColorSpan
 import android.text.style.MetricAffectingSpan
+import android.text.style.ReplacementSpan
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.widget.EditText
 
 const val FONT_MASK = 3
@@ -15,10 +22,20 @@ const val ITALIC = 8
 const val UNDER = 16
 const val STRIKE = 32
 const val MARK_MASK = 7 shl 6
+// Bit 31 says bits 9-14 hold a text size. Without it, bits 9 and up hold a picture number.
+const val SIZED = Int.MIN_VALUE
+const val SIZE_MASK = SIZED or (63 shl 9)
+const val NORMAL_SIZE = 17
 val MARKS = intArrayOf(0, 0x80FFD60A.toInt(), 0x80FF8A3D.toInt(), 0x8034C759.toInt(), 0x80FF5C8A.toInt())
+
+fun imageOf(f: Int) = if (f < 0) 0 else f shr 9
+fun sizeOf(f: Int) = if (f < 0) (f ushr 9) and 63 else NORMAL_SIZE
+
+private var spPixels = 1f
 
 fun loadFaces(context: Context): List<Typeface> {
     imageDir = java.io.File(context.filesDir, "images")
+    spPixels = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1f, context.resources.displayMetrics)
     val fallback = listOf(Typeface.SANS_SERIF, Typeface.SERIF, Typeface.MONOSPACE)
     return SLOTS.mapIndexed { i, slot ->
         val custom = fontFile(context, slot)
@@ -34,6 +51,7 @@ private interface Mine
 private class Look(val face: Typeface, val f: Int) : MetricAffectingSpan(), Mine {
     private fun apply(p: TextPaint) {
         p.typeface = face
+        if (f < 0) p.textSize = sizeOf(f) * spPixels
         p.isFakeBoldText = f and BOLD != 0
         p.textSkewX = if (f and ITALIC != 0) -0.25f else 0f
         p.isUnderlineText = f and UNDER != 0
@@ -46,6 +64,34 @@ private class Look(val face: Typeface, val f: Int) : MetricAffectingSpan(), Mine
 private class Mark(color: Int) : BackgroundColorSpan(color), Mine
 
 private class Picture(d: android.graphics.drawable.Drawable) : android.text.style.ImageSpan(d), Mine
+
+// Draws an orange play button in place of "run/"
+private class RunSpan : ReplacementSpan(), Mine {
+    var width = 0
+
+    override fun getSize(p: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+        if (fm != null) p.getFontMetricsInt(fm)
+        width = (p.textSize * 1.8f).toInt()
+        return width
+    }
+
+    override fun draw(
+        canvas: Canvas, text: CharSequence?, start: Int, end: Int,
+        x: Float, top: Int, y: Int, bottom: Int, p: Paint
+    ) {
+        val s = p.textSize
+        val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+        brush.color = 0xFFF26B1D.toInt()
+        canvas.drawRoundRect(RectF(x, y - s, x + s * 1.6f, y + s * 0.3f), s * 0.4f, s * 0.4f, brush)
+        brush.color = -1
+        val path = Path()
+        path.moveTo(x + s * 0.6f, y - s * 0.7f)
+        path.lineTo(x + s * 1.15f, y - s * 0.35f)
+        path.lineTo(x + s * 0.6f, y.toFloat())
+        path.close()
+        canvas.drawPath(path, brush)
+    }
+}
 
 fun decode(spans: String, length: Int, defaultFont: Int): MutableList<Int> {
     val out = ArrayList<Int>(length)
@@ -101,10 +147,19 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
         e.setSpan(Look(faces[f and FONT_MASK], f), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         val mark = (f and MARK_MASK) shr 6
         if (mark > 0) e.setSpan(Mark(MARKS[mark]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        if (e[a] == '\uFFFC') imageSpanDrawable(f shr 9)?.let {
+        if (e[a] == '\uFFFC') imageSpanDrawable(imageOf(f))?.let {
             e.setSpan(Picture(it), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         a = b
+    }
+    var line = from
+    while (line < to) {
+        var end = TextUtils.indexOf(e, '\n', line)
+        if (end < 0) end = e.length
+        if ((line == 0 || e[line - 1] == '\n') && parseCommand(e.substring(line, end)) != null) {
+            e.setSpan(RunSpan(), line, line + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        line = end + 1
     }
 }
 
@@ -122,15 +177,18 @@ class RichEditText(context: Context) : EditText(context) {
     private val redos = ArrayList<Snap>()
     private var loading = false
     private var lastSnap = 0L
+    private var pressed = -1
     var current = 0
     var changed: () -> Unit = {}
     var edited: (at: Int, removed: Int, added: Int) -> Unit = { _, _, _ -> }
     var moved: (() -> Unit)? = null
+    var cursorChanged: (() -> Unit)? = null
+    var onRun: ((Int) -> Unit)? = null
 
     init {
         background = null
         gravity = Gravity.TOP or Gravity.START
-        textSize = 17f
+        textSize = NORMAL_SIZE.toFloat()
         typeface = faces[0]
         setPadding(48, 16, 48, 48)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
@@ -201,6 +259,67 @@ class RichEditText(context: Context) : EditText(context) {
         moved?.invoke()
     }
 
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        cursorChanged?.invoke()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) pressed = buttonAt(event.x, event.y)
+        if (pressed >= 0) {
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                if (buttonAt(event.x, event.y) == pressed) onRun?.invoke(pressed)
+                pressed = -1
+            }
+            if (event.actionMasked == MotionEvent.ACTION_CANCEL) pressed = -1
+            return true
+        }
+        return super.onTouchEvent(event)
+    }
+
+    // Start of the command line whose button is at this point, or -1
+    private fun buttonAt(x: Float, y: Float): Int {
+        val l = layout ?: return -1
+        val ty = y + scrollY - totalPaddingTop
+        if (ty < 0 || ty > l.height) return -1
+        val start = l.getLineStart(l.getLineForVertical(ty.toInt()))
+        val span = editableText.getSpans(start, minOf(start + 1, length()), RunSpan::class.java)
+            .firstOrNull { editableText.getSpanStart(it) == start } ?: return -1
+        val tx = x + scrollX - totalPaddingLeft
+        return if (tx >= 0 && tx <= span.width) start else -1
+    }
+
+    private fun startOfLine(at: Int) = text.toString().lastIndexOf('\n', at - 1) + 1
+
+    private fun endOfLine(at: Int): Int {
+        val end = text.toString().indexOf('\n', at)
+        return if (end < 0) length() else end
+    }
+
+    fun lineAt(start: Int) = text.toString().substring(start, endOfLine(start))
+
+    fun cursorLine(): String {
+        val at = selectionStart
+        if (at < 0 || at != selectionEnd) return ""
+        return lineAt(startOfLine(at))
+    }
+
+    fun replaceCursorLine(value: String, back: Int) {
+        val at = selectionStart.coerceAtLeast(0)
+        val start = startOfLine(at)
+        editableText.replace(start, endOfLine(at), value)
+        setSelection((start + value.length - back).coerceIn(0, length()))
+    }
+
+    // Writes the answer under a sum, updating an old answer if there is one
+    fun answer(start: Int, value: String) {
+        val end = endOfLine(start)
+        val result = "= $value"
+        if (end < length() && lineAt(end + 1).startsWith("= ")) {
+            editableText.replace(end + 1, endOfLine(end + 1), result)
+        } else editableText.insert(end, "\n$result")
+    }
+
     private fun redraw(from: Int, to: Int) {
         val e = editableText
         val a = TextUtils.lastIndexOf(e, '\n', from.coerceAtMost(e.length) - 1) + 1
@@ -268,6 +387,29 @@ class RichEditText(context: Context) : EditText(context) {
             redraw(a, b)
             changed()
         }
+    }
+
+    // size 0 means the default size
+    fun resize(size: Int) {
+        val value = if (size == 0) 0 else SIZED or (size shl 9)
+        current = (current and SIZE_MASK.inv()) or value
+        val a = minOf(selectionStart, selectionEnd)
+        val b = maxOf(selectionStart, selectionEnd)
+        if (a >= 0 && b > a) {
+            val now = System.currentTimeMillis()
+            if (now - lastSnap > 800) { remember(); lastSnap = now }
+            for (i in a until b) {
+                if (text[i] != '\uFFFC') formats[i] = (formats[i] and SIZE_MASK.inv()) or value
+            }
+            redraw(a, b)
+            changed()
+            post { moved?.invoke() }
+        }
+    }
+
+    fun sizeHere(): Int {
+        val a = minOf(selectionStart, selectionEnd)
+        return if (a >= 0 && selectionStart != selectionEnd) sizeOf(formats[a]) else sizeOf(current)
     }
 
     fun toggle(bit: Int) {
