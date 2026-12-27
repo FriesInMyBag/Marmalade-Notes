@@ -1,0 +1,257 @@
+package com.marmalade
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ResolveInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.Uri
+import android.provider.ContactsContract
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import java.math.BigDecimal
+import java.math.MathContext
+
+class Command(val name: String, val arg: String)
+class App(val label: String, val component: ComponentName, val info: ResolveInfo)
+class Tip(
+    val label: String, val detail: String, val line: String,
+    val back: Int = 0, val app: App? = null, val askContacts: Boolean = false
+)
+
+private val MAINS = listOf(
+    "website" to "Open a site or search", "app" to "Open an app", "call" to "Dial a number",
+    "map" to "Find a place", "note" to "Open or add a note", "calc" to "Do some math"
+)
+private val RUN = Regex("^run/\\s*(\\S*)(?:\\s+(.*))?$", RegexOption.IGNORE_CASE)
+private val SEARCH = Regex("^search/\\s*[\"“”](.*)[\"“”]$", RegexOption.IGNORE_CASE)
+private val SITE = Regex("^\\S+\\.\\S{2,}$")
+private val PHONE = Regex("^[+\\d*#][\\d ()\\-.*#+]{2,}$")
+
+// Returns a command only when the line is complete enough to run
+fun parseCommand(line: String): Command? {
+    val m = RUN.find(line) ?: return null
+    val name = m.groupValues[1].lowercase()
+    val arg = m.groupValues[2].trim()
+    if (arg.isEmpty()) return null
+    val ready = when (name) {
+        "website" -> SEARCH.find(arg)?.groupValues?.get(1)?.isNotBlank() ?: SITE.matches(arg)
+        "app", "map" -> true
+        "call" -> PHONE.matches(arg)
+        "note" -> if (arg.startsWith("add/", true)) arg.drop(4).isNotBlank() else !arg.equals("add", true)
+        "calc" -> calculate(arg) != null
+        else -> false
+    }
+    return if (ready) Command(name, arg) else null
+}
+
+private class Sum(private val s: String) {
+    private var i = 0
+
+    private fun eat(c: Char): Boolean {
+        if (i < s.length && s[i] == c) { i++; return true }
+        return false
+    }
+
+    fun all(): Double {
+        val v = add()
+        require(i == s.length)
+        return v
+    }
+
+    private fun add(): Double {
+        var v = multiply()
+        while (true) {
+            v = if (eat('+')) v + multiply() else if (eat('-')) v - multiply() else return v
+        }
+    }
+
+    private fun multiply(): Double {
+        var v = sign()
+        while (true) {
+            if (eat('*')) v *= sign()
+            else if (eat('/')) {
+                val by = sign()
+                if (by == 0.0) throw ArithmeticException()
+                v /= by
+            } else return v
+        }
+    }
+
+    private fun sign(): Double = if (eat('-')) -sign() else power()
+
+    private fun power(): Double {
+        var v = value()
+        while (eat('%')) v /= 100
+        return if (eat('^')) Math.pow(v, sign()) else v
+    }
+
+    private fun value(): Double {
+        if (eat('(')) {
+            val v = add()
+            require(eat(')'))
+            return v
+        }
+        val from = i
+        while (i < s.length && (s[i].isDigit() || s[i] == '.')) i++
+        return s.substring(from, i).toDouble()
+    }
+}
+
+fun calculate(input: String): String? {
+    if (input.isBlank() || input.length > 200) return null
+    val s = input.lowercase().replace("of", "*").replace('x', '*').replace('×', '*')
+        .replace('÷', '/').replace('−', '-').replace(",", "").filterNot { it.isWhitespace() }
+    return try {
+        val v = Sum(s).all()
+        when {
+            v.isNaN() -> "not a real number"
+            v.isInfinite() -> "too big"
+            else -> BigDecimal(v).round(MathContext(12)).stripTrailingZeros().toPlainString()
+        }
+    } catch (e: ArithmeticException) {
+        "can't divide by zero"
+    } catch (e: IllegalArgumentException) {
+        null
+    }
+}
+
+fun installedApps(context: Context): List<App> {
+    val pm = context.packageManager
+    val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    return pm.queryIntentActivities(main, 0).map {
+        App(it.loadLabel(pm).toString(), ComponentName(it.activityInfo.packageName, it.activityInfo.name), it)
+    }.sortedBy { it.label.lowercase() }
+}
+
+fun contacts(context: Context): List<Pair<String, String>> = runCatching {
+    val phone = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+    val columns = arrayOf(
+        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+        ContactsContract.CommonDataKinds.Phone.NUMBER
+    )
+    context.contentResolver.query(phone, columns, null, null, "${columns[0]} ASC")!!.use { c ->
+        buildList {
+            while (c.moveToNext()) {
+                val name = c.getString(0) ?: continue
+                val number = (c.getString(1) ?: continue).filter { it.isDigit() || it in "+*#" }
+                add(name to number)
+            }
+        }.distinct()
+    }
+}.getOrDefault(emptyList())
+
+// Suggestions for the line the cursor is on
+fun tips(
+    line: String, apps: () -> List<App>, people: List<Pair<String, String>>?, titles: () -> List<String>
+): List<Tip> {
+    val m = RUN.find(line) ?: return emptyList()
+    val name = m.groupValues[1].lowercase()
+    if (m.groups[2] == null) {
+        return MAINS.filter { it.first.startsWith(name) }.map { Tip(it.first, it.second, "run/ ${it.first} ") }
+    }
+    val arg = m.groupValues[2].trimStart()
+    val found: List<Tip> = when (name) {
+        "website" ->
+            if ("search/".startsWith(arg.lowercase()))
+                listOf(Tip("search/", "Search the web", "run/ website search/ \"\"", 1))
+            else emptyList()
+        "app" -> apps().filter { it.label.contains(arg, true) }
+            .sortedBy { !it.label.startsWith(arg, true) }
+            .map { Tip(it.label, "", "run/ app ${it.label}", app = it) }
+        "call" ->
+            if (people == null) {
+                if (arg.any { it.isDigit() }) emptyList()
+                else listOf(Tip("Allow contacts", "Tap to search by name", "", askContacts = true))
+            } else people.filter { it.first.contains(arg, true) }
+                .map { Tip(it.first, it.second, "run/ call ${it.second}") }
+        "note" -> {
+            val add = if ("add/".startsWith(arg.lowercase()))
+                listOf(Tip("add/", "Make a new note", "run/ note add/ ")) else emptyList()
+            val old = if (arg.startsWith("add/", true)) emptyList()
+            else titles().filter { it.contains(arg, true) }.map { Tip(it, "Note", "run/ note $it") }
+            add + old
+        }
+        else -> emptyList()
+    }
+    return found.filter { it.line != line }.take(40)
+}
+
+private fun address(arg: String): String {
+    val search = SEARCH.find(arg)
+    return when {
+        search != null -> "https://www.google.com/search?q=" + Uri.encode(search.groupValues[1])
+        arg.startsWith("https://", true) || arg.startsWith("http://", true) -> arg
+        else -> "https://$arg"
+    }
+}
+
+fun describe(c: Command) = when (c.name) {
+    "website" -> "Open ${address(c.arg)}"
+    "app" -> "Open the app \"${c.arg}\""
+    "call" -> "Dial ${c.arg}"
+    else -> "Search the map for \"${c.arg}\""
+}
+
+fun launchCommand(context: Context, c: Command) {
+    fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    val intent = when (c.name) {
+        "website" -> Intent(Intent.ACTION_VIEW, Uri.parse(address(c.arg)))
+        "call" -> Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", c.arg, null))
+        "map" -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(c.arg)))
+        else -> {
+            val all = installedApps(context)
+            val app = all.firstOrNull { it.label.equals(c.arg, true) }
+                ?: all.firstOrNull { it.label.startsWith(c.arg, true) }
+                ?: return toast("App not installed")
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.component)
+        }
+    }
+    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .onFailure { toast("Nothing on this phone can open that") }
+}
+
+@Composable
+private fun AppIcon(app: App) {
+    val context = LocalContext.current
+    val picture = remember(app.component) {
+        val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        val icon = app.info.loadIcon(context.packageManager)
+        icon.setBounds(0, 0, 96, 96)
+        icon.draw(Canvas(bitmap))
+        bitmap.asImageBitmap()
+    }
+    Image(picture, null, Modifier.padding(end = 12.dp).size(32.dp))
+}
+
+@Composable
+fun CommandPanel(list: List<Tip>, pick: (Tip) -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 176.dp)) {
+            items(list) { tip ->
+                Row(
+                    Modifier.fillMaxWidth().clickable { pick(tip) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    tip.app?.let { AppIcon(it) }
+                    Column {
+                        Text(tip.label, style = MaterialTheme.typography.bodyLarge)
+                        if (tip.detail.isNotEmpty()) Text(tip.detail, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+}
