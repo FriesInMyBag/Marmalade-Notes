@@ -2,10 +2,14 @@
 
 package com.marmalade
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -31,6 +35,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import java.text.DateFormat
 import java.util.Date
+import kotlin.math.roundToInt
 
 @Composable
 private fun Handle(hideDirection: Float, set: (Boolean) -> Unit, toggle: () -> Unit) {
@@ -61,6 +66,7 @@ fun Editor(
     val id = target.note
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("ui", Context.MODE_PRIVATE) }
+    val imported = remember { context.getSharedPreferences("imported", Context.MODE_PRIVATE).getBoolean("$id", false) }
     val start = remember { store.note(id) }
     var page by remember { mutableIntStateOf(target.page.coerceIn(1, store.pageCount(id))) }
     var count by remember { mutableIntStateOf(store.pageCount(id)) }
@@ -85,6 +91,13 @@ fun Editor(
     var replacement by remember { mutableStateOf("") }
     var hideTop by remember { mutableStateOf(prefs.getBoolean("hideTop", false)) }
     var hideBottom by remember { mutableStateOf(prefs.getBoolean("hideBottom", false)) }
+    var line by remember { mutableStateOf("") }
+    var sizing by remember { mutableStateOf(false) }
+    var textSize by remember { mutableIntStateOf(NORMAL_SIZE) }
+    var people by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
+    var pending by remember { mutableStateOf<Command?>(null) }
+    var duplicate by remember { mutableStateOf("") }
+    val apps = remember { lazy { installedApps(context) } }
     val edit = remember { RichEditText(context).apply { current = start.font } }
 
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -121,6 +134,40 @@ fun Editor(
         onClose()
     }
     fun act(action: () -> Unit) { action(); fmt = edit.current }
+    fun setSize(value: Int) {
+        textSize = value.coerceIn(10, 48)
+        act { edit.resize(textSize) }
+    }
+
+    fun named(name: String) = store.list(false, "").firstOrNull { it.title.equals(name, true) }
+    fun open(note: Long) {
+        save()
+        if (note == id) toast("You're already in that note") else onFollow(page, Target(note))
+    }
+    fun make(name: String) {
+        val made = store.create()
+        store.save(made, name, 1, "", "")
+        open(made)
+    }
+    fun noteCommand(arg: String) {
+        save()
+        if (arg.startsWith("add/", true)) {
+            val name = arg.drop(4).trim().take(200)
+            if (named(name) == null) make(name) else duplicate = name
+        } else {
+            val found = named(arg)
+            if (found == null) toast("No note called $arg") else open(found.id)
+        }
+    }
+    fun runLine(at: Int) {
+        val command = parseCommand(edit.lineAt(at)) ?: return
+        when {
+            command.name == "calc" -> calculate(command.arg)?.let { edit.answer(at, it) }
+            command.name == "note" -> noteCommand(command.arg)
+            imported -> pending = command
+            else -> { save(); launchCommand(context, command) }
+        }
+    }
 
     fun findNext() {
         if (query.isEmpty()) return
@@ -165,9 +212,14 @@ fun Editor(
         store.addBox(id, uid, 0, 0, "", image, edit.anchorAt(40))
         boxes = store.boxes(uid)
     }
+    val askContacts = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) people = contacts(context) else toast("You can still type the number")
+    }
 
     remember {
-        edit.changed = { later(); tick++ }
+        edit.changed = { later(); tick++; line = edit.cursorLine() }
+        edit.cursorChanged = { line = edit.cursorLine() }
+        edit.onRun = { runLine(it) }
         edit.moved = { tick++ }
         edit.edited = { at, removed, added ->
             boxes.forEach {
@@ -177,12 +229,22 @@ fun Editor(
         }
         show()
     }
-    LaunchedEffect(Unit) { if (target.word > 0) edit.jumpTo(target.word) }
+    LaunchedEffect(Unit) {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+            people = contacts(context)
+        }
+        if (target.word > 0) edit.jumpTo(target.word)
+    }
     DisposableEffect(Unit) { onDispose { edit.removeCallbacks(saver) } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
-    BackHandler { if (finding) finding = false else close() }
+    BackHandler { if (finding) finding = false else if (sizing) sizing = false else close() }
 
     val ink = MaterialTheme.colorScheme.onSurface.toArgb()
+    val suggestions = remember(line, people) {
+        tips(line, { apps.value }, people) {
+            store.list(false, "").map { it.title }.filter { it.isNotBlank() }
+        }
+    }
 
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
@@ -278,6 +340,21 @@ fun Editor(
                 }
             }
 
+            if (suggestions.isNotEmpty()) CommandPanel(suggestions) { tip ->
+                if (tip.askContacts) askContacts.launch(Manifest.permission.READ_CONTACTS)
+                else edit.replaceCursorLine(tip.line, tip.back)
+            }
+            if (sizing) Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton({ setSize(textSize - 1) }) { Text("−") }
+                Slider(
+                    textSize.toFloat(), { setSize(it.roundToInt()) },
+                    Modifier.weight(1f), valueRange = 10f..48f
+                )
+                TextButton({ setSize(textSize + 1) }) { Text("+") }
+                Text("$textSize")
+                TextButton({ sizing = false }) { Text("Close") }
+            }
+
             Handle(1f, { setBottom(it) }) { setBottom(!hideBottom) }
             if (!hideBottom) {
                 Row(
@@ -294,9 +371,11 @@ fun Editor(
                     SLOT_NAMES.forEachIndexed { i, name ->
                         FilterChip(fmt and FONT_MASK == i, { act { edit.style(FONT_MASK, i) } }, { Text(name) })
                     }
+                    FilterChip(sizing, { textSize = edit.sizeHere(); sizing = !sizing }, { Text("Size") })
                     listOf("B" to BOLD, "I" to ITALIC, "U" to UNDER, "S" to STRIKE).forEach { (name, bit) ->
                         FilterChip(fmt and bit != 0, { act { edit.toggle(bit) } }, { Text(name) })
                     }
+                    FilterChip(fmt >= 0, { textSize = NORMAL_SIZE; act { edit.resize(0) } }, { Text("D") })
                     listOf("No mark", "Yellow", "Orange", "Green", "Pink").forEachIndexed { i, name ->
                         FilterChip(
                             (fmt and MARK_MASK) shr 6 == i, { act { edit.style(MARK_MASK, i shl 6) } }, { Text(name) },
@@ -336,6 +415,27 @@ fun Editor(
         title = { Text("Folder name") },
         text = { OutlinedTextField(folder, { folder = it.take(30) }, singleLine = true) },
         confirmButton = { TextButton({ store.setFolder(id, folder.trim()); naming = false }) { Text("Save") } }
+    )
+    pending?.let { command ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Run this command?") },
+            text = { Text("This note was imported.\n\n${describe(command)}") },
+            confirmButton = {
+                TextButton({ pending = null; save(); launchCommand(context, command) }) { Text("Run") }
+            },
+            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } }
+        )
+    }
+    if (duplicate.isNotEmpty()) AlertDialog(
+        onDismissRequest = { duplicate = "" },
+        title = { Text("\"$duplicate\" already exists") },
+        confirmButton = {
+            TextButton({ val found = named(duplicate); duplicate = ""; found?.let { open(it.id) } }) { Text("Open it") }
+        },
+        dismissButton = {
+            TextButton({ val name = duplicate; duplicate = ""; make(name) }) { Text("Make another") }
+        }
     )
     if (confirm.isNotEmpty()) Confirm("This $confirm will be erased from storage.", { confirm = "" }) {
         if (confirm == "note") {
