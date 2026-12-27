@@ -1,5 +1,6 @@
 package com.marmalade
 
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -37,6 +38,7 @@ private val MAINS = listOf(
 )
 private val RUN = Regex("^run/\\s*(\\S*)(?:\\s+(.*))?$", RegexOption.IGNORE_CASE)
 private val SEARCH = Regex("^search/\\s*[\"“”](.*)[\"“”]$", RegexOption.IGNORE_CASE)
+private val WHATSAPP = Regex("^whatsapp/\\s*(.*)$", RegexOption.IGNORE_CASE)
 private val SITE = Regex("^\\S+\\.\\S{2,}$")
 private val PHONE = Regex("^[+\\d*#][\\d ()\\-.*#+]{2,}$")
 
@@ -49,7 +51,7 @@ fun parseCommand(line: String): Command? {
     val ready = when (name) {
         "website" -> SEARCH.find(arg)?.groupValues?.get(1)?.isNotBlank() ?: SITE.matches(arg)
         "app", "map" -> true
-        "call" -> PHONE.matches(arg)
+        "call" -> PHONE.matches(WHATSAPP.find(arg)?.groupValues?.get(1) ?: arg)
         "note" -> if (arg.startsWith("add/", true)) arg.drop(4).isNotBlank() else !arg.equals("add", true)
         "calc" -> calculate(arg) != null
         else -> false
@@ -171,12 +173,19 @@ fun tips(
         "app" -> apps().filter { it.label.contains(arg, true) }
             .sortedBy { !it.label.startsWith(arg, true) }
             .map { Tip(it.label, "", "run/ app ${it.label}", app = it) }
-        "call" ->
-            if (people == null) {
-                if (arg.any { it.isDigit() }) emptyList()
+        "call" -> {
+            val whatsapp = arg.startsWith("whatsapp/", true)
+            val find = if (whatsapp) arg.drop(9).trim() else arg
+            val start = if (whatsapp) "run/ call whatsapp/ " else "run/ call "
+            val sub = if (!whatsapp && "whatsapp/".startsWith(arg.lowercase()))
+                listOf(Tip("whatsapp/", "Voice call on WhatsApp", "run/ call whatsapp/ ")) else emptyList()
+            val found = if (people == null) {
+                if (find.any { it.isDigit() }) emptyList()
                 else listOf(Tip("Allow contacts", "Tap to search by name", "", askContacts = true))
-            } else people.filter { it.first.contains(arg, true) }
-                .map { Tip(it.first, it.second, "run/ call ${it.second}") }
+            } else people.filter { it.first.contains(find, true) }
+                .map { Tip(it.first, it.second, start + it.second) }
+            sub + found
+        }
         "note" -> {
             val add = if ("add/".startsWith(arg.lowercase()))
                 listOf(Tip("add/", "Make a new note", "run/ note add/ ")) else emptyList()
@@ -201,12 +210,66 @@ private fun address(arg: String): String {
 fun describe(c: Command) = when (c.name) {
     "website" -> "Open ${address(c.arg)}"
     "app" -> "Open the app \"${c.arg}\""
-    "call" -> "Dial ${c.arg}"
+    "call" -> WHATSAPP.find(c.arg)?.let { "Call ${it.groupValues[1]} on WhatsApp" } ?: "Dial ${c.arg}"
     else -> "Search the map for \"${c.arg}\""
+}
+
+private const val VOIP = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+
+// Contact name and WhatsApp call entry for a number, if the phone has them
+private fun whatsappEntry(context: Context, number: String): Pair<String, Long>? = runCatching {
+    val resolver = context.contentResolver
+    val tail = number.filter { it.isDigit() }.trimStart('0').takeLast(8)
+    val lookup = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+    val people = resolver.query(
+        lookup,
+        arrayOf(ContactsContract.PhoneLookup._ID, ContactsContract.PhoneLookup.DISPLAY_NAME),
+        null, null, null
+    )!!.use { c ->
+        buildList { while (c.moveToNext()) add(c.getLong(0) to (c.getString(1) ?: number)) }
+    }
+    people.firstNotNullOfOrNull { (contact, name) ->
+        resolver.query(
+            ContactsContract.Data.CONTENT_URI,
+            arrayOf(ContactsContract.Data._ID, ContactsContract.Data.DATA1),
+            "${ContactsContract.Data.CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} = ?",
+            arrayOf("$contact", VOIP), null
+        )!!.use { c ->
+            var found: Pair<String, Long>? = null
+            while (found == null && c.moveToNext()) {
+                val digits = (c.getString(1) ?: "").substringBefore('@').filter { it.isDigit() }
+                if (digits.endsWith(tail)) found = name to c.getLong(0)
+            }
+            found
+        }
+    }
+}.getOrNull()
+
+private fun whatsapp(context: Context, number: String) {
+    val entry = whatsappEntry(context, number)
+    if (entry == null && number.startsWith("0")) {
+        Toast.makeText(context, "Add + and the country code to this number", Toast.LENGTH_LONG).show()
+        return
+    }
+    val intent = if (entry != null) {
+        Intent(Intent.ACTION_VIEW)
+            .setDataAndType(Uri.parse("content://com.android.contacts/data/${entry.second}"), VOIP)
+    } else Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + number.filter { it.isDigit() }))
+    intent.setPackage("com.whatsapp")
+    AlertDialog.Builder(context)
+        .setTitle(if (entry != null) "Call ${entry.first} on WhatsApp?" else "Open WhatsApp chat?")
+        .setMessage(if (entry != null) number else "Direct calling isn't available for $number. Tap call in the chat.")
+        .setPositiveButton(if (entry != null) "Call" else "Open") { _, _ ->
+            runCatching { context.startActivity(intent) }
+                .onFailure { Toast.makeText(context, "Couldn't open WhatsApp", Toast.LENGTH_SHORT).show() }
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
 }
 
 fun launchCommand(context: Context, c: Command) {
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    if (c.name == "call") WHATSAPP.find(c.arg)?.let { return whatsapp(context, it.groupValues[1].trim()) }
     val intent = when (c.name) {
         "website" -> Intent(Intent.ACTION_VIEW, Uri.parse(address(c.arg)))
         "call" -> Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", c.arg, null))
