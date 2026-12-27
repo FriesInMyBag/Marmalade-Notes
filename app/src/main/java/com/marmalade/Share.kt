@@ -59,7 +59,7 @@ private fun addImage(context: Context, uri: Uri): Int {
 }
 
 private fun imagesIn(spans: String) =
-    spans.split(';').filter { it.isNotEmpty() }.map { it.substringAfter(':').toInt() shr 9 }.filter { it > 0 }
+    spans.split(';').filter { it.isNotEmpty() }.map { imageOf(it.substringAfter(':').toInt()) }.filter { it > 0 }
 
 private fun numbers(store: NoteStore, sql: String): List<Long> =
     store.readableDatabase.rawQuery(sql, null).use {
@@ -73,7 +73,7 @@ fun cleanImages(context: Context, store: NoteStore) {
         while (it.moveToNext()) used.addAll(imagesIn(it.getString(0)))
     }
     numbers(store, "SELECT idx FROM boxes WHERE tnote = 0").forEach { used.add(it.toInt()) }
-    RichEditText.clipFormats.forEach { used.add(it shr 9) }
+    RichEditText.clipFormats.forEach { used.add(imageOf(it)) }
     File(context.filesDir, "images").listFiles()?.forEach {
         val id = it.nameWithoutExtension.toIntOrNull()
         if (id != null && id !in used) {
@@ -164,8 +164,10 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
                 val spans = p.getString("spans").split(';').filter { it.isNotEmpty() }.joinToString("") {
                     val (count, f) = it.split(':').map(String::toInt)
                     total += count
-                    require(count in 1..MAX_CHARS && total <= MAX_CHARS && f >= 0 && f and 3 < 3 && (f shr 6 and 7) < 5)
-                    "$count:${(f and 511) or ((imageMap[f shr 9] ?: 0) shl 9)};"
+                    require(count in 1..MAX_CHARS && total <= MAX_CHARS && f and 3 < 3 && (f shr 6 and 7) < 5)
+                    val high = if (f < 0) SIZED or (sizeOf(f).coerceIn(10, 48) shl 9)
+                    else (imageMap[imageOf(f)] ?: 0) shl 9
+                    "$count:${(f and 511) or high};"
                 }
                 store.save(id, n.getString("title").take(200), j + 1, p.getString("text").take(MAX_CHARS), spans)
                 pageMap[p.getString("uid")] = store.page(id, j + 1).uid
@@ -196,6 +198,9 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
         }
         db.setTransactionSuccessful()
         prefs.apply()
+        val marks = context.getSharedPreferences("imported", Context.MODE_PRIVATE).edit()
+        noteMap.values.forEach { marks.putBoolean("$it", true) }
+        marks.apply()
     } finally {
         db.endTransaction()
     }
