@@ -17,6 +17,7 @@ import android.view.MotionEvent
 import android.widget.EditText
 
 const val FONT_MASK = 3
+const val MONO = 2
 const val BOLD = 4
 const val ITALIC = 8
 const val UNDER = 16
@@ -136,6 +137,10 @@ fun replaceAll(text: String, formats: List<Int>, find: String, value: String): R
     return Replaced(out.toString(), styles, hits)
 }
 
+// Commands only work when "run/" is typed in Mono
+private fun isMono(formats: List<Int>, start: Int) =
+    start + 4 <= formats.size && (start until start + 4).all { formats[it] and FONT_MASK == MONO }
+
 fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to: Int) {
     e.getSpans(from, to, Mine::class.java).forEach { e.removeSpan(it) }
     var a = from
@@ -156,7 +161,9 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
     while (line < to) {
         var end = TextUtils.indexOf(e, '\n', line)
         if (end < 0) end = e.length
-        if ((line == 0 || e[line - 1] == '\n') && parseCommand(e.substring(line, end)) != null) {
+        if ((line == 0 || e[line - 1] == '\n') && isMono(formats, line) &&
+            parseCommand(e.substring(line, end)) != null
+        ) {
             e.setSpan(RunSpan(), line, line + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         line = end + 1
@@ -298,10 +305,12 @@ class RichEditText(context: Context) : EditText(context) {
 
     fun lineAt(start: Int) = text.toString().substring(start, endOfLine(start))
 
+    // Empty unless the line starts in Mono, so no command tab appears for other fonts
     fun cursorLine(): String {
         val at = selectionStart
         if (at < 0 || at != selectionEnd) return ""
-        return lineAt(startOfLine(at))
+        val start = startOfLine(at)
+        return if (isMono(formats, start)) lineAt(start) else ""
     }
 
     fun replaceCursorLine(value: String, back: Int) {
