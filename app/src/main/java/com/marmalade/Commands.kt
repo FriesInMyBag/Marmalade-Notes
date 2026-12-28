@@ -34,7 +34,8 @@ class Tip(
 
 private val MAINS = listOf(
     "website" to "Open a site or search", "app" to "Open an app", "call" to "Dial a number",
-    "map" to "Find a place", "note" to "Open or add a note", "calc" to "Do some math"
+    "map" to "Find a place", "note" to "Open or add a note", "calc" to "Do some math",
+    "Tange" to "Tange's Note, or bring him out"
 )
 private val RUN = Regex("^run/\\s*(\\S*)(?:\\s+(.*))?$", RegexOption.IGNORE_CASE)
 private val SEARCH = Regex("^search/\\s*[\"“”](.*)[\"“”]$", RegexOption.IGNORE_CASE)
@@ -47,6 +48,7 @@ fun parseCommand(line: String): Command? {
     val m = RUN.find(line) ?: return null
     val name = m.groupValues[1].lowercase()
     val arg = m.groupValues[2].trim()
+    if (name == "tange") return if (arg.isEmpty()) Command(name, "") else null
     if (arg.isEmpty()) return null
     val ready = when (name) {
         "website" -> SEARCH.find(arg)?.groupValues?.get(1)?.isNotBlank() ?: SITE.matches(arg)
@@ -162,7 +164,9 @@ fun tips(
     val m = RUN.find(line) ?: return emptyList()
     val name = m.groupValues[1].lowercase()
     if (m.groups[2] == null) {
-        return MAINS.filter { it.first.startsWith(name) }.map { Tip(it.first, it.second, "run/ ${it.first} ") }
+        return MAINS.filter { it.first.startsWith(name, true) }.map {
+            Tip(it.first, it.second, if (it.first == "Tange") "run/ Tange" else "run/ ${it.first} ")
+        }.filter { it.line != line }
     }
     val arg = m.groupValues[2].trimStart()
     val found: List<Tip> = when (name) {
@@ -294,6 +298,7 @@ private fun whatsapp(context: Context, number: String) {
 
 fun launchCommand(context: Context, c: Command) {
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    if (c.name == "tange") return
     if (c.name == "call") WHATSAPP.find(c.arg)?.let { return whatsapp(context, it.groupValues[1].trim()) }
     val intent = when (c.name) {
         "website" -> Intent(Intent.ACTION_VIEW, Uri.parse(address(c.arg)))
