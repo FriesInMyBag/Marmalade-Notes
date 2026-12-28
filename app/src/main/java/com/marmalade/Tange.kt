@@ -12,47 +12,107 @@ import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
-// O = orange, K = black eye, . = empty
-private val SPRITE = listOf(
-    ".O.........O.",
-    "..OO.....OO..",
-    "...OO...OO...",
-    "....OOOOO....",
-    "....OKOKO....",
-    "OOOOOKOKOOOOO",
-    "....OOOOO....",
-    "...OO...OO...",
-    "..OO.....OO..",
-    ".O.........O."
+private val SKIN = 0xFFD77757.toInt()
+
+// O = body, K = black eye, . = empty
+private val FREE_ART = listOf(
+    ".OO.....OO.",
+    "..OO...OO..",
+    "...OO.OO...",
+    "....OOO....",
+    "OOOOKOKOOOO",
+    "OOOOOOOOOOO",
+    "....OOO....",
+    "...OO.OO...",
+    "..OO...OO..",
+    ".OO.....OO."
 )
+private val BOTTOM_ART = listOf(
+    "...OKOKO...",
+    "OOOOOOOOOOO"
+)
+private val TOP_ART = BOTTOM_ART.reversed()
+private val LEFT_ART = BOTTOM_ART[0].map { "O$it" }
+private val RIGHT_ART = BOTTOM_ART[0].map { "${it}O" }
 
-private class TangeView(context: Context, val cell: Int) : View(context) {
+private enum class Side { FREE, BOTTOM, TOP, LEFT, RIGHT }
+
+// pad = invisible extra space so flat Tange is easy to grab
+private class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
+    var side = Side.FREE
+        set(value) {
+            field = value
+            requestLayout()
+            invalidate()
+        }
+    var squash = 1f
+        set(value) {
+            field = value
+            invalidate()
+        }
     private val brush = Paint()
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(SPRITE[0].length * cell, SPRITE.size * cell)
+    fun widthFor(s: Side) = when (s) {
+        Side.LEFT, Side.RIGHT -> 2 * cell + pad
+        else -> 11 * cell
+    }
+
+    fun heightFor(s: Side) = when (s) {
+        Side.FREE -> 10 * cell
+        Side.TOP, Side.BOTTOM -> 2 * cell + pad
+        else -> 11 * cell
+    }
+
+    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(widthFor(side), heightFor(side))
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        // Stops the "back" swipe from stealing him off the side walls
+        if (Build.VERSION.SDK_INT >= 29) systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
+    }
 
     override fun onDraw(canvas: Canvas) {
-        SPRITE.forEachIndexed { y, row ->
+        val art = when (side) {
+            Side.FREE -> FREE_ART
+            Side.BOTTOM -> BOTTOM_ART
+            Side.TOP -> TOP_ART
+            Side.LEFT -> LEFT_ART
+            Side.RIGHT -> RIGHT_ART
+        }
+        val dx = if (side == Side.RIGHT) pad else 0
+        val dy = if (side == Side.BOTTOM) pad else 0
+        canvas.save()
+        if (side == Side.FREE) canvas.scale(1f, squash, width / 2f, height.toFloat())
+        art.forEachIndexed { y, row ->
             row.forEachIndexed { x, c ->
                 if (c != '.') {
-                    brush.color = if (c == 'K') 0xFF000000.toInt() else 0xFFF26B1D.toInt()
-                    canvas.drawRect(
-                        (x * cell).toFloat(), (y * cell).toFloat(),
-                        ((x + 1) * cell).toFloat(), ((y + 1) * cell).toFloat(), brush
-                    )
+                    brush.color = if (c == 'K') 0xFF000000.toInt() else SKIN
+                    val left = (dx + x * cell).toFloat()
+                    val top = (dy + y * cell).toFloat()
+                    canvas.drawRect(left, top, left + cell, top + cell, brush)
                 }
             }
         }
+        canvas.restore()
     }
 }
 
@@ -77,9 +137,24 @@ class TangeService : Service() {
         var out = false
     }
 
-    private var tange: View? = null
+    private var tange: TangeView? = null
     private var house: View? = null
+    private var probe: View? = null
+    private lateinit var spot: WindowManager.LayoutParams
     private val windows by lazy { getSystemService(WindowManager::class.java) }
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var px = 0f
+    private var py = 0f
+    private var vx = 0f
+    private var vy = 0f
+    private var lastTime = 0L
+    private var target = -1f
+
+    private val d get() = resources.displayMetrics.density
+    private val areaW get() = probe?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+    private val areaH get() = probe?.height?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -116,39 +191,86 @@ class TangeService : Service() {
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
     )
 
+    // An invisible, untouchable window that measures where the borders are
+    private fun addProbe() {
+        val view = View(this)
+        val full = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { alpha = 0f }
+        view.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            val resized = r - l != oldR - oldL || b - t != oldB - oldT
+            // Screen rotated or bars changed: stick to the new border
+            if (resized && oldR > oldL) handler.post {
+                tange?.let { if (it.side != Side.FREE) stick(it.side) }
+            }
+        }
+        windows.addView(view, full)
+        probe = view
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun appear() {
-        val d = resources.displayMetrics.density
-        val view = TangeView(this, (5 * d).toInt())
-        val spot = layout().apply {
+        addProbe()
+        val view = TangeView(this, (5 * d).toInt(), (14 * d).toInt())
+        px = 40 * d
+        py = 200 * d
+        spot = layout().apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (40 * d).toInt()
-            y = (200 * d).toInt()
+            x = px.toInt()
+            y = py.toInt()
         }
-        var startX = 0
-        var startY = 0
+        var startX = 0f
+        var startY = 0f
         var touchX = 0f
         var touchY = 0f
+        var moved = false
+        var from = Side.FREE
+        val trail = ArrayDeque<Triple<Long, Float, Float>>()
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+
         view.setOnTouchListener { _, e ->
-            val screen = resources.displayMetrics
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = spot.x
-                    startY = spot.y
+                    halt()
+                    from = view.side
+                    view.squash = 1f
+                    pop()
+                    startX = px
+                    startY = py
                     touchX = e.rawX
                     touchY = e.rawY
+                    moved = false
+                    trail.clear()
+                    trail.add(Triple(e.eventTime, e.rawX, e.rawY))
                     showHouse()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    spot.x = startX + (e.rawX - touchX).toInt()
-                    spot.y = startY + (e.rawY - touchY).toInt()
-                    windows.updateViewLayout(view, spot)
+                    if (hypot(e.rawX - touchX, e.rawY - touchY) > slop) moved = true
+                    px = (startX + e.rawX - touchX).coerceIn(0f, maxX())
+                    py = (startY + e.rawY - touchY).coerceIn(0f, maxY())
+                    move()
+                    trail.add(Triple(e.eventTime, e.rawX, e.rawY))
+                    while (trail.size > 1 && e.eventTime - trail.first().first > 100) trail.removeFirst()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     hideHouse()
-                    val atHouse = e.rawY > screen.heightPixels - 170 * d &&
-                        kotlin.math.abs(e.rawX - screen.widthPixels / 2f) < 80 * d
-                    if (e.actionMasked == MotionEvent.ACTION_UP && atHouse) stopSelf()
+                    trail.add(Triple(e.eventTime, e.rawX, e.rawY))
+                    while (trail.size > 1 && e.eventTime - trail.first().first > 100) trail.removeFirst()
+                    val first = trail.first()
+                    val seconds = (e.eventTime - first.first) / 1000f
+                    val speedX = if (seconds > 0) (e.rawX - first.second) / seconds else 0f
+                    val speedY = if (seconds > 0) (e.rawY - first.third) / seconds else 0f
+                    val atHouse = moved &&
+                        py + view.heightFor(Side.FREE) / 2f > areaH - 170 * d &&
+                        abs(px + view.widthFor(Side.FREE) / 2f - areaW / 2f) < 80 * d
+                    when {
+                        e.actionMasked == MotionEvent.ACTION_UP && atHouse -> stopSelf()
+                        !moved && from != Side.FREE -> stick(from)
+                        else -> release(speedX, speedY)
+                    }
                 }
             }
             true
@@ -156,16 +278,173 @@ class TangeService : Service() {
         windows.addView(view, spot)
         tange = view
         out = true
+        fall()
+    }
+
+    private fun maxX(): Float {
+        val view = tange ?: return 0f
+        return (areaW - view.widthFor(view.side)).coerceAtLeast(0).toFloat()
+    }
+
+    private fun maxY(): Float {
+        val view = tange ?: return 0f
+        return (areaH - view.heightFor(view.side)).coerceAtLeast(0).toFloat()
+    }
+
+    private fun move() {
+        val view = tange ?: return
+        spot.x = px.roundToInt()
+        spot.y = py.roundToInt()
+        windows.updateViewLayout(view, spot)
+    }
+
+    private fun halt() {
+        handler.removeCallbacksAndMessages(null)
+        target = -1f
+    }
+
+    // Changes shape while keeping him centered on the same place
+    private fun reshape(side: Side) {
+        val view = tange ?: return
+        val cx = px + view.widthFor(view.side) / 2f
+        val cy = py + view.heightFor(view.side) / 2f
+        view.side = side
+        px = (cx - view.widthFor(side) / 2f).coerceIn(0f, maxX())
+        py = (cy - view.heightFor(side) / 2f).coerceIn(0f, maxY())
+    }
+
+    private fun pop() {
+        if (tange?.side == Side.FREE) return
+        reshape(Side.FREE)
+        move()
+    }
+
+    private fun stick(side: Side) {
+        val view = tange ?: return
+        halt()
+        view.squash = 1f
+        reshape(side)
+        when (side) {
+            Side.LEFT -> px = 0f
+            Side.RIGHT -> px = maxX()
+            Side.TOP -> py = 0f
+            Side.BOTTOM -> py = maxY()
+            Side.FREE -> {}
+        }
+        move()
+        if (side == Side.LEFT || side == Side.RIGHT) handler.postDelayed(climb, 1500)
+    }
+
+    private fun release(speedX: Float, speedY: Float) {
+        // A flick sends him flying
+        if (hypot(speedX, speedY) > 700 * d) {
+            vx = speedX.coerceIn(-2500 * d, 2500 * d)
+            vy = speedY.coerceIn(-2500 * d, 2500 * d)
+            startFlying()
+            return
+        }
+        // A gentle drop near a border grabs it, otherwise he falls
+        val nearest = listOf(
+            Side.LEFT to px,
+            Side.RIGHT to maxX() - px,
+            Side.TOP to py,
+            Side.BOTTOM to maxY() - py
+        ).minByOrNull { it.second }
+        if (nearest != null && nearest.second < 40 * d) stick(nearest.first) else fall()
+    }
+
+    private fun fall() {
+        vx = 0f
+        vy = 0f
+        startFlying()
+    }
+
+    private fun startFlying() {
+        halt()
+        lastTime = SystemClock.uptimeMillis()
+        handler.post(fly)
+    }
+
+    private val fly: Runnable = object : Runnable {
+        override fun run() {
+            val view = tange ?: return
+            val now = SystemClock.uptimeMillis()
+            val dt = ((now - lastTime) / 1000f).coerceAtMost(0.032f)
+            lastTime = now
+            vy += 2200 * d * dt
+            px += vx * dt
+            py += vy * dt
+            view.squash = (view.squash + dt * 3).coerceAtMost(1f)
+            when {
+                px <= 0f && vx < 0 -> {
+                    px = 0f
+                    stick(Side.LEFT)
+                    return
+                }
+                px >= maxX() && vx > 0 -> {
+                    px = maxX()
+                    stick(Side.RIGHT)
+                    return
+                }
+                py <= 0f && vy < 0 -> {
+                    py = 0f
+                    stick(Side.TOP)
+                    return
+                }
+                py >= maxY() && vy > 0 -> {
+                    py = maxY()
+                    px = px.coerceIn(0f, maxX())
+                    if (vy > 500 * d) {
+                        // Bounce
+                        vy = -vy * 0.35f
+                        vx *= 0.6f
+                        view.squash = 0.6f
+                    } else {
+                        // Land: squish, then go flat
+                        view.squash = 0.55f
+                        move()
+                        handler.postDelayed({ stick(Side.BOTTOM) }, 180)
+                        return
+                    }
+                }
+            }
+            px = px.coerceIn(0f, maxX())
+            move()
+            handler.postDelayed(this, 16)
+        }
+    }
+
+    // Slowly climbs up and down the side walls, resting in between
+    private val climb: Runnable = object : Runnable {
+        override fun run() {
+            val view = tange ?: return
+            if (view.side != Side.LEFT && view.side != Side.RIGHT) return
+            if (!power.isInteractive) {
+                handler.postDelayed(this, 5000)
+                return
+            }
+            if (target < 0) target = (0..maxY().toInt()).random().toFloat()
+            val step = 1f * d
+            if (abs(target - py) <= step) {
+                py = target
+                target = -1f
+                handler.postDelayed(this, (2000L..6000L).random())
+            } else {
+                py += if (target > py) step else -step
+                handler.postDelayed(this, 32)
+            }
+            move()
+        }
     }
 
     private fun showHouse() {
         if (house != null) return
         val view = TextView(this).apply { text = "🏠"; textSize = 48f }
-        val spot = layout().apply {
+        val place = layout().apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = (48 * resources.displayMetrics.density).toInt()
+            y = (48 * d).toInt()
         }
-        windows.addView(view, spot)
+        windows.addView(view, place)
         house = view
     }
 
@@ -175,9 +454,12 @@ class TangeService : Service() {
     }
 
     override fun onDestroy() {
+        halt()
         hideHouse()
         tange?.let { windows.removeView(it) }
         tange = null
+        probe?.let { windows.removeView(it) }
+        probe = null
         out = false
         super.onDestroy()
     }
