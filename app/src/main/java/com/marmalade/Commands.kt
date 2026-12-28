@@ -214,10 +214,16 @@ fun describe(c: Command) = when (c.name) {
     else -> "Search the map for \"${c.arg}\""
 }
 
-private const val VOIP = "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+// WhatsApp and WhatsApp Business, with the contact entry type each uses for voice calls
+private val WHATSAPPS = listOf(
+    "com.whatsapp" to "vnd.android.cursor.item/vnd.com.whatsapp.voip.call",
+    "com.whatsapp.w4b" to "vnd.android.cursor.item/vnd.com.whatsapp.w4b.voip.call"
+)
+
+private class Entry(val name: String, val id: Long, val digits: String, val app: String, val type: String)
 
 // Contact name and WhatsApp call entry for a number, if the phone has them
-private fun whatsappEntry(context: Context, number: String): Pair<String, Long>? = runCatching {
+private fun whatsappEntry(context: Context, number: String): Entry? = runCatching {
     val resolver = context.contentResolver
     val tail = number.filter { it.isDigit() }.trimStart('0').takeLast(8)
     val lookup = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
@@ -231,19 +237,34 @@ private fun whatsappEntry(context: Context, number: String): Pair<String, Long>?
     people.firstNotNullOfOrNull { (contact, name) ->
         resolver.query(
             ContactsContract.Data.CONTENT_URI,
-            arrayOf(ContactsContract.Data._ID, ContactsContract.Data.DATA1),
-            "${ContactsContract.Data.CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} = ?",
-            arrayOf("$contact", VOIP), null
+            arrayOf(ContactsContract.Data._ID, ContactsContract.Data.DATA1, ContactsContract.Data.MIMETYPE),
+            "${ContactsContract.Data.CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} IN (?, ?)",
+            arrayOf("$contact", WHATSAPPS[0].second, WHATSAPPS[1].second), null
         )!!.use { c ->
-            var found: Pair<String, Long>? = null
+            var found: Entry? = null
             while (found == null && c.moveToNext()) {
                 val digits = (c.getString(1) ?: "").substringBefore('@').filter { it.isDigit() }
-                if (digits.endsWith(tail)) found = name to c.getLong(0)
+                val app = WHATSAPPS.firstOrNull { it.second == c.getString(2) }
+                if (app != null && digits.endsWith(tail)) {
+                    found = Entry(name, c.getLong(0), digits, app.first, app.second)
+                }
             }
             found
         }
     }
 }.getOrNull()
+
+// Returns null if it opened, otherwise the name of the error
+private fun tryStart(context: Context, intent: Intent): String? =
+    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .exceptionOrNull()?.javaClass?.simpleName
+
+private fun openChat(context: Context, digits: String) {
+    val link = Uri.parse("https://wa.me/$digits")
+    val apps: List<String?> = WHATSAPPS.map { it.first } + listOf(null)
+    val opened = apps.any { tryStart(context, Intent(Intent.ACTION_VIEW, link).setPackage(it)) == null }
+    if (!opened) Toast.makeText(context, "Couldn't open WhatsApp", Toast.LENGTH_SHORT).show()
+}
 
 private fun whatsapp(context: Context, number: String) {
     val entry = whatsappEntry(context, number)
@@ -251,17 +272,21 @@ private fun whatsapp(context: Context, number: String) {
         Toast.makeText(context, "Add + and the country code to this number", Toast.LENGTH_LONG).show()
         return
     }
-    val intent = if (entry != null) {
-        Intent(Intent.ACTION_VIEW)
-            .setDataAndType(Uri.parse("content://com.android.contacts/data/${entry.second}"), VOIP)
-    } else Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + number.filter { it.isDigit() }))
-    intent.setPackage("com.whatsapp")
     AlertDialog.Builder(context)
-        .setTitle(if (entry != null) "Call ${entry.first} on WhatsApp?" else "Open WhatsApp chat?")
+        .setTitle(if (entry != null) "Call ${entry.name} on WhatsApp?" else "Open WhatsApp chat?")
         .setMessage(if (entry != null) number else "Direct calling isn't available for $number. Tap call in the chat.")
         .setPositiveButton(if (entry != null) "Call" else "Open") { _, _ ->
-            runCatching { context.startActivity(intent) }
-                .onFailure { Toast.makeText(context, "Couldn't open WhatsApp", Toast.LENGTH_SHORT).show() }
+            if (entry == null) openChat(context, number.filter { it.isDigit() })
+            else {
+                val call = Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(Uri.parse("content://com.android.contacts/data/${entry.id}"), entry.type)
+                    .setPackage(entry.app)
+                val error = tryStart(context, call)
+                if (error != null) {
+                    Toast.makeText(context, "Direct call failed: $error. Opening chat.", Toast.LENGTH_LONG).show()
+                    openChat(context, entry.digits)
+                }
+            }
         }
         .setNegativeButton("Cancel", null)
         .show()
