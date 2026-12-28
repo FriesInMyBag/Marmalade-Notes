@@ -18,7 +18,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
@@ -142,7 +141,6 @@ class TangeService : Service() {
     private var probe: View? = null
     private lateinit var spot: WindowManager.LayoutParams
     private val windows by lazy { getSystemService(WindowManager::class.java) }
-    private val power by lazy { getSystemService(PowerManager::class.java) }
     private val handler = Handler(Looper.getMainLooper())
 
     private var px = 0f
@@ -150,7 +148,6 @@ class TangeService : Service() {
     private var vx = 0f
     private var vy = 0f
     private var lastTime = 0L
-    private var target = -1f
 
     private val d get() = resources.displayMetrics.density
     private val areaW get() = probe?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
@@ -214,7 +211,7 @@ class TangeService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun appear() {
         addProbe()
-        val view = TangeView(this, (5 * d).toInt(), (14 * d).toInt())
+        val view = TangeView(this, (10 * d).toInt(), (14 * d).toInt())
         px = 40 * d
         py = 200 * d
         spot = layout().apply {
@@ -300,7 +297,6 @@ class TangeService : Service() {
 
     private fun halt() {
         handler.removeCallbacksAndMessages(null)
-        target = -1f
     }
 
     // Changes shape while keeping him centered on the same place
@@ -332,7 +328,6 @@ class TangeService : Service() {
             Side.FREE -> {}
         }
         move()
-        if (side == Side.LEFT || side == Side.RIGHT) handler.postDelayed(climb, 1500)
     }
 
     private fun release(speedX: Float, speedY: Float) {
@@ -411,29 +406,6 @@ class TangeService : Service() {
             px = px.coerceIn(0f, maxX())
             move()
             handler.postDelayed(this, 16)
-        }
-    }
-
-    // Slowly climbs up and down the side walls, resting in between
-    private val climb: Runnable = object : Runnable {
-        override fun run() {
-            val view = tange ?: return
-            if (view.side != Side.LEFT && view.side != Side.RIGHT) return
-            if (!power.isInteractive) {
-                handler.postDelayed(this, 5000)
-                return
-            }
-            if (target < 0) target = (0..maxY().toInt()).random().toFloat()
-            val step = 1f * d
-            if (abs(target - py) <= step) {
-                py = target
-                target = -1f
-                handler.postDelayed(this, (2000L..6000L).random())
-            } else {
-                py += if (target > py) step else -step
-                handler.postDelayed(this, 32)
-            }
-            move()
         }
     }
 
