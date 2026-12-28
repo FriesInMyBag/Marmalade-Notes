@@ -1,6 +1,11 @@
 package com.marmalade
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -32,6 +38,11 @@ fun Home(store: NoteStore, onOpen: (Long) -> Unit, onSettings: () -> Unit) {
     val all = remember(query, trash, version) { store.list(trash, query) }
     val folders = all.map { it.folder }.filter { it.isNotEmpty() }.distinct().sorted()
     val notes = all.filter { trash || folder.isEmpty() || it.folder == folder }
+    val context = LocalContext.current
+    // Tange comes out whether or not notifications are allowed
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        toggleTange(context)
+    }
 
     BackHandler(trash) { trash = false }
 
@@ -56,6 +67,12 @@ fun Home(store: NoteStore, onOpen: (Long) -> Unit, onSettings: () -> Unit) {
                 Text("${notes.size} notes", color = Color(0xFF1F1A17), style = MaterialTheme.typography.labelSmall)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     val ink = ButtonDefaults.textButtonColors(contentColor = Color(0xFF1F1A17))
+                    TextButton({
+                        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED
+                        ) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        else toggleTange(context)
+                    }, colors = ink) { Text("Tange") }
                     TextButton({ grid = !grid }, colors = ink) { Text(if (grid) "List" else "Grid") }
                     TextButton({ trash = !trash }, colors = ink) { Text(if (trash) "Notes" else "Trash") }
                     TextButton(onSettings, colors = ink) { Text("Fonts") }
