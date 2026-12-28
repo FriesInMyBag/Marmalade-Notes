@@ -6,12 +6,15 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -25,10 +28,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -36,6 +43,21 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+
+// Tange sitting in his note. O = body, K = eye
+private val NOTE_TANGE = listOf(
+    ".OO.....OO.",
+    "..OO...OO..",
+    "...OO.OO...",
+    "....OOO....",
+    "OOOOKOKOOOO",
+    "OOOOOOOOOOO",
+    "....OOO....",
+    "...OO.OO...",
+    "..OO...OO..",
+    ".OO.....OO."
+)
 
 @Composable
 private fun Handle(hideDirection: Float, set: (Boolean) -> Unit, toggle: () -> Unit) {
@@ -66,6 +88,7 @@ fun Editor(
     val id = target.note
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("ui", Context.MODE_PRIVATE) }
+    val isTange = remember { prefs.getLong("tangeNote", 0L) == id }
     val imported = remember { context.getSharedPreferences("imported", Context.MODE_PRIVATE).getBoolean("$id", false) }
     val start = remember { store.note(id) }
     var page by remember { mutableIntStateOf(target.page.coerceIn(1, store.pageCount(id))) }
@@ -97,8 +120,13 @@ fun Editor(
     var people by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var pending by remember { mutableStateOf<Command?>(null) }
     var duplicate by remember { mutableStateOf("") }
+    var out by remember { mutableStateOf(TangeService.out) }
+    var pull by remember { mutableStateOf(Offset.Zero) }
     val apps = remember { lazy { installedApps(context) } }
     val edit = remember { RichEditText(context).apply { current = start.font } }
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        toggleTange(context)
+    }
 
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     fun setTop(v: Boolean) { hideTop = v; prefs.edit().putBoolean("hideTop", v).apply() }
@@ -130,7 +158,9 @@ fun Editor(
     fun go(n: Int) { save(); page = n; show() }
     fun close() {
         save()
-        if (title.isBlank() && count == 1 && edit.length() == 0 && store.boxCount(id) == 0) store.deleteForever(id)
+        if (!isTange && title.isBlank() && count == 1 && edit.length() == 0 && store.boxCount(id) == 0) {
+            store.deleteForever(id)
+        }
         onClose()
     }
     fun act(action: () -> Unit) { action(); fmt = edit.current }
@@ -159,9 +189,40 @@ fun Editor(
             if (found == null) toast("No note called $arg") else open(found.id)
         }
     }
+
+    fun bringOut() {
+        save()
+        if (TangeService.out) toast("Tange is already out")
+        else if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else toggleTange(context)
+    }
+    fun sendHome() {
+        context.stopService(Intent(context, TangeService::class.java))
+    }
+    // There is only ever one Tange's Note
+    fun tangeCommand() {
+        save()
+        if (isTange) {
+            bringOut()
+            return
+        }
+        val old = prefs.getLong("tangeNote", 0L)
+        if (store.list(true, "").any { it.id == old }) store.trash(old, false)
+        if (old != 0L && store.exists(old)) open(old)
+        else {
+            val made = store.create()
+            store.save(made, "Tange's Note", 1, "", "")
+            prefs.edit().putLong("tangeNote", made).apply()
+            open(made)
+        }
+    }
+
     fun runLine(at: Int) {
         val command = parseCommand(edit.lineAt(at)) ?: return
         when {
+            command.name == "tange" -> tangeCommand()
             command.name == "calc" -> calculate(command.arg)?.let { edit.answer(at, it) }
             command.name == "note" -> noteCommand(command.arg)
             imported -> pending = command
@@ -235,219 +296,294 @@ fun Editor(
         }
         if (target.word > 0) edit.jumpTo(target.word)
     }
+    if (isTange) LaunchedEffect(Unit) {
+        while (true) {
+            out = TangeService.out
+            delay(300)
+        }
+    }
     DisposableEffect(Unit) { onDispose { edit.removeCallbacks(saver) } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     BackHandler { if (finding) finding = false else if (sizing) sizing = false else close() }
 
-    val ink = MaterialTheme.colorScheme.onSurface.toArgb()
     val suggestions = remember(line, people) {
         tips(line, { apps.value }, people) {
             store.list(false, "").map { it.title }.filter { it.isNotBlank() }
         }
     }
 
-    Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
-            if (!hideTop) {
-                TopAppBar(
-                    title = {},
-                    navigationIcon = {
-                        IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-                    },
-                    actions = {
-                        TextButton(onClick = { edit.undo() }) { Text("Undo") }
-                        TextButton(onClick = { edit.redo() }) { Text("Redo") }
-                        IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Menu") }
-                        DropdownMenu(menu, { menu = false }) {
-                            @Composable
-                            fun item(label: String, action: () -> Unit) =
-                                DropdownMenuItem({ Text(label) }, { menu = false; action() })
-                            item("Find and replace") { finding = true }
-                            item(if (pinned) "Unpin" else "Pin") { pinned = !pinned; store.pin(id, pinned) }
-                            item("Folder") { naming = true }
-                            item("Change color") { color = (color + 1) % NOTE_COLORS.size; store.setColor(id, color) }
-                            item("Export Marmalade file") { share("json") }
-                            item("Export PDF") { share("pdf") }
-                            item("Share as text") {
-                                save()
-                                val all = (1..count).joinToString("\n\n") { store.page(id, it).text }.replace("\uFFFC", "")
-                                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-                                    .putExtra(Intent.EXTRA_TEXT, "$title\n\n$all".take(100_000))
-                                context.startActivity(Intent.createChooser(send, "Share note"))
+    // Tange's Note is always black with orange writing
+    val orange = Color(0xFFFF8A3D)
+    val colors = if (!isTange) MaterialTheme.colorScheme else darkColorScheme(
+        primary = orange, onPrimary = Color.Black,
+        background = Color.Black, onBackground = orange,
+        surface = Color.Black, onSurface = orange,
+        surfaceVariant = Color(0xFF1A1A1A), onSurfaceVariant = orange,
+        surfaceContainer = Color(0xFF1A1A1A), surfaceContainerHigh = Color(0xFF1A1A1A),
+        surfaceContainerHighest = Color(0xFF1A1A1A),
+        secondaryContainer = Color(0xFF4A2A14), onSecondaryContainer = orange
+    )
+
+    MaterialTheme(colorScheme = colors) {
+        val ink = MaterialTheme.colorScheme.onSurface.toArgb()
+
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
+                if (!hideTop) {
+                    TopAppBar(
+                        title = {},
+                        navigationIcon = {
+                            IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                        },
+                        actions = {
+                            TextButton(onClick = { edit.undo() }) { Text("Undo") }
+                            TextButton(onClick = { edit.redo() }) { Text("Redo") }
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Menu") }
+                            DropdownMenu(menu, { menu = false }) {
+                                @Composable
+                                fun item(label: String, action: () -> Unit) =
+                                    DropdownMenuItem({ Text(label) }, { menu = false; action() })
+                                item("Find and replace") { finding = true }
+                                item(if (pinned) "Unpin" else "Pin") { pinned = !pinned; store.pin(id, pinned) }
+                                item("Folder") { naming = true }
+                                item("Change color") { color = (color + 1) % NOTE_COLORS.size; store.setColor(id, color) }
+                                item("Export Marmalade file") { share("json") }
+                                item("Export PDF") { share("pdf") }
+                                item("Share as text") {
+                                    save()
+                                    val all = (1..count).joinToString("\n\n") { store.page(id, it).text }.replace("\uFFFC", "")
+                                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                                        .putExtra(Intent.EXTRA_TEXT, "$title\n\n$all".take(100_000))
+                                    context.startActivity(Intent.createChooser(send, "Share note"))
+                                }
+                                item("Move to trash") {
+                                    save()
+                                    if (isTange) sendHome()
+                                    store.trash(id, true)
+                                    onClose()
+                                }
+                                if (count > 1) item("Delete this page forever") { confirm = "page" }
+                                item("Delete note forever") { confirm = "note" }
                             }
-                            item("Move to trash") { save(); store.trash(id, true); onClose() }
-                            if (count > 1) item("Delete this page forever") { confirm = "page" }
-                            item("Delete note forever") { confirm = "note" }
                         }
-                    }
-                )
-                TextField(
-                    title, { title = it.take(200); later() }, Modifier.fillMaxWidth(),
-                    placeholder = { Text("Title") },
-                    textStyle = MaterialTheme.typography.headlineSmall,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent
                     )
-                )
-                Text(
-                    "$total words · $length / $MAX_CHARS",
-                    Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall
-                )
-            }
-            Handle(-1f, { setTop(it) }) { setTop(!hideTop) }
-
-            if (finding) Column(Modifier.padding(horizontal = 12.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(query, { query = it }, Modifier.weight(1f), placeholder = { Text("Find") }, singleLine = true)
-                    OutlinedTextField(replacement, { replacement = it }, Modifier.weight(1f), placeholder = { Text("Replace") }, singleLine = true)
-                }
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    TextButton({ findNext() }) { Text("Next") }
-                    TextButton({ edit.swap(query, replacement); findNext() }) { Text("Replace") }
-                    TextButton({ replaceEverywhere() }) { Text("Replace all") }
-                    TextButton({ finding = false }) { Text("Close") }
-                }
-            }
-
-            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
-                val w = constraints.maxWidth
-                AndroidView(
-                    factory = { edit },
-                    modifier = Modifier.fillMaxSize(),
-                    update = { it.setTextColor(ink); it.setHintTextColor((ink and 0x00FFFFFF) or 0x66000000) }
-                )
-                boxes.forEach { box ->
-                    key(box.id) {
-                        LinkCard(
-                            store, box, edit, { tick }, w,
-                            beforeFlip = { save() },
-                            onOpen = { n, word ->
-                                save()
-                                if (box.tnote == id) {
-                                    go(n)
-                                    if (word > 0) edit.jumpTo(word)
-                                } else onFollow(page, Target(box.tnote, n, word))
-                            },
-                            onDelete = {
-                                save()
-                                store.deleteBox(box.id)
-                                boxes = store.boxes(uid)
-                                cleanImages(context, store)
-                            }
+                    TextField(
+                        title, { title = it.take(200); later() }, Modifier.fillMaxWidth(),
+                        placeholder = { Text("Title") },
+                        textStyle = MaterialTheme.typography.headlineSmall,
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent
                         )
+                    )
+                    Text(
+                        "$total words · $length / $MAX_CHARS",
+                        Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                Handle(-1f, { setTop(it) }) { setTop(!hideTop) }
+
+                if (finding) Column(Modifier.padding(horizontal = 12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(query, { query = it }, Modifier.weight(1f), placeholder = { Text("Find") }, singleLine = true)
+                        OutlinedTextField(replacement, { replacement = it }, Modifier.weight(1f), placeholder = { Text("Replace") }, singleLine = true)
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton({ findNext() }) { Text("Next") }
+                        TextButton({ edit.swap(query, replacement); findNext() }) { Text("Replace") }
+                        TextButton({ replaceEverywhere() }) { Text("Replace all") }
+                        TextButton({ finding = false }) { Text("Close") }
                     }
                 }
-            }
 
-            if (suggestions.isNotEmpty()) CommandPanel(suggestions) { tip ->
-                if (tip.askContacts) askContacts.launch(Manifest.permission.READ_CONTACTS)
-                else edit.replaceCursorLine(tip.line, tip.back)
-            }
-            if (sizing) Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton({ setSize(textSize - 1) }) { Text("−") }
-                Slider(
-                    textSize.toFloat(), { setSize(it.roundToInt()) },
-                    Modifier.weight(1f), valueRange = 10f..48f
-                )
-                TextButton({ setSize(textSize + 1) }) { Text("+") }
-                Text("$textSize")
-                TextButton({ sizing = false }) { Text("Close") }
-            }
-
-            Handle(1f, { setBottom(it) }) { setBottom(!hideBottom) }
-            if (!hideBottom) {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-                    Arrangement.spacedBy(6.dp), Alignment.CenterVertically
-                ) {
-                    Box {
-                        AssistChip({ boxMenu = true }, { Text("＋ Box") })
-                        DropdownMenu(boxMenu, { boxMenu = false }) {
-                            DropdownMenuItem({ Text("Link") }, { boxMenu = false; save(); picking = true })
-                            DropdownMenuItem({ Text("Image") }, { boxMenu = false; share("image") })
+                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                    val w = constraints.maxWidth
+                    val h = constraints.maxHeight
+                    AndroidView(
+                        factory = { edit },
+                        modifier = Modifier.fillMaxSize(),
+                        update = { it.setTextColor(ink); it.setHintTextColor((ink and 0x00FFFFFF) or 0x66000000) }
+                    )
+                    boxes.forEach { box ->
+                        key(box.id) {
+                            LinkCard(
+                                store, box, edit, { tick }, w,
+                                beforeFlip = { save() },
+                                onOpen = { n, word ->
+                                    save()
+                                    if (box.tnote == id) {
+                                        go(n)
+                                        if (word > 0) edit.jumpTo(word)
+                                    } else onFollow(page, Target(box.tnote, n, word))
+                                },
+                                onDelete = {
+                                    save()
+                                    store.deleteBox(box.id)
+                                    boxes = store.boxes(uid)
+                                    cleanImages(context, store)
+                                }
+                            )
                         }
                     }
-                    SLOT_NAMES.forEachIndexed { i, name ->
-                        FilterChip(fmt and FONT_MASK == i, { act { edit.style(FONT_MASK, i) } }, { Text(name) })
+                    if (isTange) {
+                        val density = LocalDensity.current
+                        val tw = with(density) { 110.dp.roundToPx() }
+                        val th = with(density) { 100.dp.roundToPx() }
+                        // Middle of the page, or just under the text once it reaches him
+                        fun place(): IntOffset {
+                            tick
+                            val textBottom = (edit.layout?.height ?: 0) + edit.totalPaddingTop - edit.scrollY
+                            val y = maxOf((h - th) / 2, textBottom).coerceAtMost((h - th).coerceAtLeast(0))
+                            return IntOffset((w - tw) / 2, y)
+                        }
+                        if (out) Column(
+                            Modifier.offset { place() }.size(110.dp, 100.dp),
+                            Arrangement.Center, Alignment.CenterHorizontally
+                        ) {
+                            Text("Tange is out", style = MaterialTheme.typography.labelSmall)
+                            TextButton({ sendHome() }) { Text("Call back") }
+                        } else Canvas(
+                            Modifier
+                                .offset { place() + IntOffset(pull.x.roundToInt(), pull.y.roundToInt()) }
+                                .size(110.dp, 100.dp)
+                                .pointerInput(Unit) {
+                                    detectDragGestures(
+                                        onDragEnd = {
+                                            if (pull.getDistance() > 60.dp.toPx()) bringOut()
+                                            pull = Offset.Zero
+                                        },
+                                        onDragCancel = { pull = Offset.Zero }
+                                    ) { change, amount -> change.consume(); pull += amount }
+                                }
+                        ) {
+                            val cell = size.width / 11
+                            NOTE_TANGE.forEachIndexed { y, row ->
+                                row.forEachIndexed { x, c ->
+                                    if (c != '.') drawRect(
+                                        if (c == 'K') Color.Black else Color(0xFFD77757),
+                                        Offset(x * cell, y * cell), Size(cell, cell)
+                                    )
+                                }
+                            }
+                        }
                     }
-                    FilterChip(sizing, { textSize = edit.sizeHere(); sizing = !sizing }, { Text("Size") })
-                    listOf("B" to BOLD, "I" to ITALIC, "U" to UNDER, "S" to STRIKE).forEach { (name, bit) ->
-                        FilterChip(fmt and bit != 0, { act { edit.toggle(bit) } }, { Text(name) })
-                    }
-                    FilterChip(fmt >= 0, { textSize = NORMAL_SIZE; act { edit.resize(0) } }, { Text("D") })
-                    listOf("No mark", "Yellow", "Orange", "Green", "Pink").forEachIndexed { i, name ->
-                        FilterChip(
-                            (fmt and MARK_MASK) shr 6 == i, { act { edit.style(MARK_MASK, i shl 6) } }, { Text(name) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = if (i == 0) Color.Transparent else Color(MARKS[i])
-                            )
-                        )
-                    }
-                    AssistChip({ edit.check() }, { Text("☑ List") })
-                    AssistChip({ edit.insert(DateFormat.getDateTimeInstance().format(Date())) }, { Text("Date") })
                 }
-                Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
-                    IconButton(onClick = { go(page - 1) }, enabled = page > 1) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous page")
+
+                if (suggestions.isNotEmpty()) CommandPanel(suggestions) { tip ->
+                    if (tip.askContacts) askContacts.launch(Manifest.permission.READ_CONTACTS)
+                    else edit.replaceCursorLine(tip.line, tip.back)
+                }
+                if (sizing) Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ setSize(textSize - 1) }) { Text("−") }
+                    Slider(
+                        textSize.toFloat(), { setSize(it.roundToInt()) },
+                        Modifier.weight(1f), valueRange = 10f..48f
+                    )
+                    TextButton({ setSize(textSize + 1) }) { Text("+") }
+                    Text("$textSize")
+                    TextButton({ sizing = false }) { Text("Close") }
+                }
+
+                Handle(1f, { setBottom(it) }) { setBottom(!hideBottom) }
+                if (!hideBottom) {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                        Arrangement.spacedBy(6.dp), Alignment.CenterVertically
+                    ) {
+                        Box {
+                            AssistChip({ boxMenu = true }, { Text("＋ Box") })
+                            DropdownMenu(boxMenu, { boxMenu = false }) {
+                                DropdownMenuItem({ Text("Link") }, { boxMenu = false; save(); picking = true })
+                                DropdownMenuItem({ Text("Image") }, { boxMenu = false; share("image") })
+                            }
+                        }
+                        SLOT_NAMES.forEachIndexed { i, name ->
+                            FilterChip(fmt and FONT_MASK == i, { act { edit.style(FONT_MASK, i) } }, { Text(name) })
+                        }
+                        FilterChip(sizing, { textSize = edit.sizeHere(); sizing = !sizing }, { Text("Size") })
+                        listOf("B" to BOLD, "I" to ITALIC, "U" to UNDER, "S" to STRIKE).forEach { (name, bit) ->
+                            FilterChip(fmt and bit != 0, { act { edit.toggle(bit) } }, { Text(name) })
+                        }
+                        FilterChip(fmt >= 0, { textSize = NORMAL_SIZE; act { edit.resize(0) } }, { Text("D") })
+                        listOf("No mark", "Yellow", "Orange", "Green", "Pink").forEachIndexed { i, name ->
+                            FilterChip(
+                                (fmt and MARK_MASK) shr 6 == i, { act { edit.style(MARK_MASK, i shl 6) } }, { Text(name) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = if (i == 0) Color.Transparent else Color(MARKS[i])
+                                )
+                            )
+                        }
+                        AssistChip({ edit.check() }, { Text("☑ List") })
+                        AssistChip({ edit.insert(DateFormat.getDateTimeInstance().format(Date())) }, { Text("Date") })
                     }
-                    Text("Page $page / $count", style = MaterialTheme.typography.labelSmall)
-                    IconButton(onClick = { go(page + 1) }, enabled = page < count) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page")
+                    Row(Modifier.fillMaxWidth(), Arrangement.Center, Alignment.CenterVertically) {
+                        IconButton(onClick = { go(page - 1) }, enabled = page > 1) {
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous page")
+                        }
+                        Text("Page $page / $count", style = MaterialTheme.typography.labelSmall)
+                        IconButton(onClick = { go(page + 1) }, enabled = page < count) {
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next page")
+                        }
+                        TextButton(
+                            onClick = { save(); store.addPage(id); count = store.pageCount(id); go(count) },
+                            enabled = count < MAX_PAGES
+                        ) { Text("+ Page") }
                     }
-                    TextButton(
-                        onClick = { save(); store.addPage(id); count = store.pageCount(id); go(count) },
-                        enabled = count < MAX_PAGES
-                    ) { Text("+ Page") }
                 }
             }
         }
-    }
 
-    if (picking) LinkPicker(store, edit.faces, { picking = false }) { tnote, tpage, word, idx ->
-        save()
-        store.addBox(id, uid, tnote, tpage, word, idx, edit.anchorAt(40))
-        boxes = store.boxes(uid)
-        picking = false
-    }
-    if (naming) AlertDialog(
-        onDismissRequest = { naming = false },
-        title = { Text("Folder name") },
-        text = { OutlinedTextField(folder, { folder = it.take(30) }, singleLine = true) },
-        confirmButton = { TextButton({ store.setFolder(id, folder.trim()); naming = false }) { Text("Save") } }
-    )
-    pending?.let { command ->
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text("Run this command?") },
-            text = { Text("This note was imported.\n\n${describe(command)}") },
-            confirmButton = {
-                TextButton({ pending = null; save(); launchCommand(context, command) }) { Text("Run") }
-            },
-            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } }
-        )
-    }
-    if (duplicate.isNotEmpty()) AlertDialog(
-        onDismissRequest = { duplicate = "" },
-        title = { Text("\"$duplicate\" already exists") },
-        confirmButton = {
-            TextButton({ val found = named(duplicate); duplicate = ""; found?.let { open(it.id) } }) { Text("Open it") }
-        },
-        dismissButton = {
-            TextButton({ val name = duplicate; duplicate = ""; make(name) }) { Text("Make another") }
-        }
-    )
-    if (confirm.isNotEmpty()) Confirm("This $confirm will be erased from storage.", { confirm = "" }) {
-        if (confirm == "note") {
-            dirty = false; store.deleteForever(id); onClose()
-        } else {
+        if (picking) LinkPicker(store, edit.faces, { picking = false }) { tnote, tpage, word, idx ->
             save()
-            store.deletePage(id, page)
-            count = store.pageCount(id)
-            page = minOf(page, count)
-            show()
+            store.addBox(id, uid, tnote, tpage, word, idx, edit.anchorAt(40))
+            boxes = store.boxes(uid)
+            picking = false
         }
-        cleanImages(context, store)
-        confirm = ""
+        if (naming) AlertDialog(
+            onDismissRequest = { naming = false },
+            title = { Text("Folder name") },
+            text = { OutlinedTextField(folder, { folder = it.take(30) }, singleLine = true) },
+            confirmButton = { TextButton({ store.setFolder(id, folder.trim()); naming = false }) { Text("Save") } }
+        )
+        pending?.let { command ->
+            AlertDialog(
+                onDismissRequest = { pending = null },
+                title = { Text("Run this command?") },
+                text = { Text("This note was imported.\n\n${describe(command)}") },
+                confirmButton = {
+                    TextButton({ pending = null; save(); launchCommand(context, command) }) { Text("Run") }
+                },
+                dismissButton = { TextButton({ pending = null }) { Text("Cancel") } }
+            )
+        }
+        if (duplicate.isNotEmpty()) AlertDialog(
+            onDismissRequest = { duplicate = "" },
+            title = { Text("\"$duplicate\" already exists") },
+            confirmButton = {
+                TextButton({ val found = named(duplicate); duplicate = ""; found?.let { open(it.id) } }) { Text("Open it") }
+            },
+            dismissButton = {
+                TextButton({ val name = duplicate; duplicate = ""; make(name) }) { Text("Make another") }
+            }
+        )
+        if (confirm.isNotEmpty()) Confirm("This $confirm will be erased from storage.", { confirm = "" }) {
+            if (confirm == "note") {
+                dirty = false
+                if (isTange) {
+                    sendHome()
+                    prefs.edit().remove("tangeNote").apply()
+                }
+                store.deleteForever(id)
+                onClose()
+            } else {
+                save()
+                store.deletePage(id, page)
+                count = store.pageCount(id)
+                page = minOf(page, count)
+                show()
+            }
+            cleanImages(context, store)
+            confirm = ""
+        }
     }
 }
