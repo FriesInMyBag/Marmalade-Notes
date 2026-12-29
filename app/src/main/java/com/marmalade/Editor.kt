@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -112,7 +113,32 @@ fun Editor(
     val noteTange = remember {
         TangeView(context, (10 * context.resources.displayMetrics.density).toInt(), 0)
     }
-    val lookUp = remember { Runnable { noteTange.look(0, 0) } }
+    val lookAway = remember { Runnable { noteTange.look(0, 0) } }
+    val lookAtCursor = remember {
+        Runnable {
+            val layout = edit.layout
+            if (layout != null && noteTange.isAttachedToWindow) {
+                val at = edit.selectionStart.coerceIn(0, edit.length())
+                val editSpot = IntArray(2)
+                val tangeSpot = IntArray(2)
+                edit.getLocationOnScreen(editSpot)
+                noteTange.getLocationOnScreen(tangeSpot)
+                val x = editSpot[0] + edit.totalPaddingLeft - edit.scrollX + layout.getPrimaryHorizontal(at)
+                val y = editSpot[1] + edit.totalPaddingTop - edit.scrollY +
+                    layout.getLineBaseline(layout.getLineForOffset(at))
+                // Direction from his eyes to the cursor
+                val dx = x - (tangeSpot[0] + noteTange.cell * 5.5f)
+                val dy = y - (tangeSpot[1] + noteTange.cell * 4.5f)
+                val near = noteTange.cell * 2
+                noteTange.look(
+                    if (dx > near) 1 else if (dx < -near) -1 else 0,
+                    if (dy > near) 1 else if (dy < -near) -1 else 0
+                )
+                noteTange.removeCallbacks(lookAway)
+                noteTange.postDelayed(lookAway, 4000)
+            }
+        }
+    }
     val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         toggleTange(context)
     }
@@ -144,11 +170,11 @@ fun Editor(
         edit.removeCallbacks(saver)
         edit.postDelayed(saver, 800)
     }
-    // Tange looks down at the note while you write
+    // Waits a moment so the text and Tange have finished moving
     fun watch() {
-        noteTange.look(0, 1)
-        noteTange.removeCallbacks(lookUp)
-        noteTange.postDelayed(lookUp, 1500)
+        if (!isTange) return
+        edit.removeCallbacks(lookAtCursor)
+        edit.postDelayed(lookAtCursor, 60)
     }
     fun go(n: Int) { save(); page = n; show() }
     fun close() {
@@ -274,7 +300,7 @@ fun Editor(
 
     remember {
         edit.changed = { later(); tick++; line = edit.cursorLine(); watch() }
-        edit.cursorChanged = { line = edit.cursorLine() }
+        edit.cursorChanged = { line = edit.cursorLine(); watch() }
         edit.onRun = { runLine(it) }
         edit.moved = { tick++ }
         edit.edited = { at, removed, added ->
@@ -297,7 +323,12 @@ fun Editor(
             delay(300)
         }
     }
-    DisposableEffect(Unit) { onDispose { edit.removeCallbacks(saver) } }
+    DisposableEffect(Unit) {
+        onDispose {
+            edit.removeCallbacks(saver)
+            edit.removeCallbacks(lookAtCursor)
+        }
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { save() }
     BackHandler { if (finding) finding = false else if (sizing) sizing = false else close() }
 
@@ -465,7 +496,11 @@ fun Editor(
                                     }
                                 }
                         ) {
-                            AndroidView(factory = { noteTange })
+                            AndroidView(factory = {
+                                // Detach from last time, or the app crashes when he returns
+                                (noteTange.parent as? ViewGroup)?.removeView(noteTange)
+                                noteTange
+                            })
                         }
                     }
                 }
