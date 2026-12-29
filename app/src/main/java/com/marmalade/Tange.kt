@@ -53,11 +53,11 @@ private val TOP_ART = BOTTOM_ART.reversed()
 private val LEFT_ART = BOTTOM_ART[0].map { "O$it" }
 private val RIGHT_ART = BOTTOM_ART[0].map { "${it}O" }
 
-private enum class Side { FREE, BOTTOM, TOP, LEFT, RIGHT }
+enum class TangeSide { FREE, BOTTOM, TOP, LEFT, RIGHT }
 
 // pad = invisible extra space so flat Tange is easy to grab
-private class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
-    var side = Side.FREE
+class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
+    var side = TangeSide.FREE
         set(value) {
             field = value
             requestLayout()
@@ -111,14 +111,14 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
         super.onDetachedFromWindow()
     }
 
-    fun widthFor(s: Side) = when (s) {
-        Side.LEFT, Side.RIGHT -> 2 * cell + pad
+    fun widthFor(s: TangeSide) = when (s) {
+        TangeSide.LEFT, TangeSide.RIGHT -> 2 * cell + pad
         else -> 11 * cell
     }
 
-    fun heightFor(s: Side) = when (s) {
-        Side.FREE -> 10 * cell
-        Side.TOP, Side.BOTTOM -> 2 * cell + pad
+    fun heightFor(s: TangeSide) = when (s) {
+        TangeSide.FREE -> 10 * cell
+        TangeSide.TOP, TangeSide.BOTTOM -> 2 * cell + pad
         else -> 11 * cell
     }
 
@@ -133,32 +133,44 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
     private fun square(canvas: Canvas, x: Float, y: Float, w: Float, h: Float) =
         canvas.drawRect(x, y, x + w, y + h, brush)
 
+    // Happy eyes, turned to match the border he's on
+    private fun happyEye(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+        val tall = side == TangeSide.LEFT || side == TangeSide.RIGHT
+        val left = cx - u * (if (tall) 3 else 5) / 2
+        val top = cy - u * (if (tall) 5 else 3) / 2
+        listOf(0 to 2, 1 to 1, 2 to 0, 3 to 1, 4 to 2).forEach { (a, b) ->
+            val (x, y) = when (side) {
+                TangeSide.LEFT -> (2 - b) to a
+                TangeSide.RIGHT -> b to a
+                TangeSide.TOP -> a to (2 - b)
+                else -> a to b
+            }
+            square(canvas, left + x * u, top + y * u, u, u)
+        }
+    }
+
     private fun drawEye(canvas: Canvas, x: Float, y: Float) {
-        val bit = cell / 3f
+        val u = cell / 4f
         brush.color = 0xFF000000.toInt()
         when {
-            happy -> {
-                square(canvas, x + bit, y + bit / 2, bit, bit)
-                square(canvas, x, y + bit * 1.5f, bit, bit)
-                square(canvas, x + bit * 2, y + bit * 1.5f, bit, bit)
-            }
-            shut -> square(canvas, x, y + bit, cell.toFloat(), bit)
-            else -> square(canvas, x + lookX * bit, y + lookY * bit, cell.toFloat(), cell.toFloat())
+            happy -> happyEye(canvas, x + cell / 2f, y + cell / 2f, u)
+            shut -> square(canvas, x, y + u * 1.5f, cell.toFloat(), u)
+            else -> square(canvas, x + lookX * u, y + lookY * u, cell.toFloat(), cell.toFloat())
         }
     }
 
     override fun onDraw(canvas: Canvas) {
         val art = when (side) {
-            Side.FREE -> FREE_ART
-            Side.BOTTOM -> BOTTOM_ART
-            Side.TOP -> TOP_ART
-            Side.LEFT -> LEFT_ART
-            Side.RIGHT -> RIGHT_ART
+            TangeSide.FREE -> FREE_ART
+            TangeSide.BOTTOM -> BOTTOM_ART
+            TangeSide.TOP -> TOP_ART
+            TangeSide.LEFT -> LEFT_ART
+            TangeSide.RIGHT -> RIGHT_ART
         }
-        val dx = if (side == Side.RIGHT) pad else 0
-        val dy = if (side == Side.BOTTOM) pad else 0
+        val dx = if (side == TangeSide.RIGHT) pad else 0
+        val dy = if (side == TangeSide.BOTTOM) pad else 0
         canvas.save()
-        if (side == Side.FREE) canvas.scale(1f, squash, width / 2f, height.toFloat())
+        if (side == TangeSide.FREE) canvas.scale(1f, squash, width / 2f, height.toFloat())
         // Body first, then the eyes on top
         brush.color = SKIN
         art.forEachIndexed { y, row ->
@@ -263,7 +275,7 @@ class TangeService : Service() {
             val resized = r - l != oldR - oldL || b - t != oldB - oldT
             // Screen rotated or bars changed: stick to the new border
             if (resized && oldR > oldL) handler.post {
-                tange?.let { if (it.side != Side.FREE) stick(it.side) }
+                tange?.let { if (it.side != TangeSide.FREE) stick(it.side) }
             }
         }
         windows.addView(view, full)
@@ -288,7 +300,7 @@ class TangeService : Service() {
         var lastX = 0f
         var lastY = 0f
         var moved = false
-        var from = Side.FREE
+        var from = TangeSide.FREE
         val trail = ArrayDeque<Triple<Long, Float, Float>>()
         val slop = ViewConfiguration.get(this).scaledTouchSlop
 
@@ -341,13 +353,13 @@ class TangeService : Service() {
                     val speedX = if (seconds > 0) (e.rawX - first.second) / seconds else 0f
                     val speedY = if (seconds > 0) (e.rawY - first.third) / seconds else 0f
                     val atHouse = moved &&
-                        py + view.heightFor(Side.FREE) / 2f > areaH - 170 * d &&
-                        abs(px + view.widthFor(Side.FREE) / 2f - areaW / 2f) < 80 * d
+                        py + view.heightFor(TangeSide.FREE) / 2f > areaH - 170 * d &&
+                        abs(px + view.widthFor(TangeSide.FREE) / 2f - areaW / 2f) < 80 * d
                     when {
                         !moved -> {
                             // A tap pets him
                             if (e.actionMasked == MotionEvent.ACTION_UP) view.pet()
-                            if (from == Side.FREE) fall() else stick(from)
+                            if (from == TangeSide.FREE) fall() else stick(from)
                         }
                         e.actionMasked == MotionEvent.ACTION_UP && atHouse -> stopSelf()
                         else -> release(speedX, speedY)
@@ -384,7 +396,7 @@ class TangeService : Service() {
     }
 
     // Changes shape while keeping him centered on the same place
-    private fun reshape(side: Side) {
+    private fun reshape(side: TangeSide) {
         val view = tange ?: return
         val cx = px + view.widthFor(view.side) / 2f
         val cy = py + view.heightFor(view.side) / 2f
@@ -394,22 +406,22 @@ class TangeService : Service() {
     }
 
     private fun pop() {
-        if (tange?.side == Side.FREE) return
-        reshape(Side.FREE)
+        if (tange?.side == TangeSide.FREE) return
+        reshape(TangeSide.FREE)
         move()
     }
 
-    private fun stick(side: Side) {
+    private fun stick(side: TangeSide) {
         val view = tange ?: return
         halt()
         view.squash = 1f
         reshape(side)
         when (side) {
-            Side.LEFT -> px = 0f
-            Side.RIGHT -> px = maxX()
-            Side.TOP -> py = 0f
-            Side.BOTTOM -> py = maxY()
-            Side.FREE -> {}
+            TangeSide.LEFT -> px = 0f
+            TangeSide.RIGHT -> px = maxX()
+            TangeSide.TOP -> py = 0f
+            TangeSide.BOTTOM -> py = maxY()
+            TangeSide.FREE -> {}
         }
         move()
     }
@@ -419,9 +431,9 @@ class TangeService : Service() {
         // Touching a wall: he holds on unless flicked away from it
         val touching = 8 * d
         when {
-            px <= touching && speedX < flick -> return stick(Side.LEFT)
-            maxX() - px <= touching && speedX > -flick -> return stick(Side.RIGHT)
-            py <= touching && speedY < flick -> return stick(Side.TOP)
+            px <= touching && speedX < flick -> return stick(TangeSide.LEFT)
+            maxX() - px <= touching && speedX > -flick -> return stick(TangeSide.RIGHT)
+            py <= touching && speedY < flick -> return stick(TangeSide.TOP)
         }
         // A flick sends him flying
         if (hypot(speedX, speedY) > flick) {
@@ -432,10 +444,10 @@ class TangeService : Service() {
         }
         // A gentle drop near a border grabs it, otherwise he falls
         val nearest = listOf(
-            Side.LEFT to px,
-            Side.RIGHT to maxX() - px,
-            Side.TOP to py,
-            Side.BOTTOM to maxY() - py
+            TangeSide.LEFT to px,
+            TangeSide.RIGHT to maxX() - px,
+            TangeSide.TOP to py,
+            TangeSide.BOTTOM to maxY() - py
         ).minByOrNull { it.second }
         if (nearest != null && nearest.second < 40 * d) stick(nearest.first) else fall()
     }
@@ -465,17 +477,17 @@ class TangeService : Service() {
             when {
                 px <= 0f && vx < 0 -> {
                     px = 0f
-                    stick(Side.LEFT)
+                    stick(TangeSide.LEFT)
                     return
                 }
                 px >= maxX() && vx > 0 -> {
                     px = maxX()
-                    stick(Side.RIGHT)
+                    stick(TangeSide.RIGHT)
                     return
                 }
                 py <= 0f && vy < 0 -> {
                     py = 0f
-                    stick(Side.TOP)
+                    stick(TangeSide.TOP)
                     return
                 }
                 py >= maxY() && vy > 0 -> {
@@ -490,7 +502,7 @@ class TangeService : Service() {
                         // Land: squish, then go flat
                         view.squash = 0.55f
                         move()
-                        handler.postDelayed({ stick(Side.BOTTOM) }, 180)
+                        handler.postDelayed({ stick(TangeSide.BOTTOM) }, 180)
                         return
                     }
                 }
