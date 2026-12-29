@@ -102,12 +102,15 @@ class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        removeCallbacks(blink)
         postDelayed(blink, 2000)
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(blink)
         removeCallbacks(calm)
+        shut = false
+        happy = false
         super.onDetachedFromWindow()
     }
 
@@ -133,11 +136,12 @@ class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
     private fun square(canvas: Canvas, x: Float, y: Float, w: Float, h: Float) =
         canvas.drawRect(x, y, x + w, y + h, brush)
 
+    private val onWall get() = side == TangeSide.LEFT || side == TangeSide.RIGHT
+
     // Happy eyes, turned to match the border he's on
     private fun happyEye(canvas: Canvas, cx: Float, cy: Float, u: Float) {
-        val tall = side == TangeSide.LEFT || side == TangeSide.RIGHT
-        val left = cx - u * (if (tall) 3 else 5) / 2
-        val top = cy - u * (if (tall) 5 else 3) / 2
+        val left = cx - u * (if (onWall) 3 else 5) / 2
+        val top = cy - u * (if (onWall) 5 else 3) / 2
         listOf(0 to 2, 1 to 1, 2 to 0, 3 to 1, 4 to 2).forEach { (a, b) ->
             val (x, y) = when (side) {
                 TangeSide.LEFT -> (2 - b) to a
@@ -151,11 +155,14 @@ class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
 
     private fun drawEye(canvas: Canvas, x: Float, y: Float) {
         val u = cell / 4f
+        val full = cell.toFloat()
         brush.color = 0xFF000000.toInt()
         when {
             happy -> happyEye(canvas, x + cell / 2f, y + cell / 2f, u)
-            shut -> square(canvas, x, y + u * 1.5f, cell.toFloat(), u)
-            else -> square(canvas, x + lookX * u, y + lookY * u, cell.toFloat(), cell.toFloat())
+            // Closed eyes turn with him too
+            shut && onWall -> square(canvas, x + u * 1.5f, y, u, full)
+            shut -> square(canvas, x, y + u * 1.5f, full, u)
+            else -> square(canvas, x + lookX * u, y + lookY * u, full, full)
         }
     }
 
