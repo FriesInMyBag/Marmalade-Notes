@@ -11,10 +11,10 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -29,7 +29,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -44,20 +43,6 @@ import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
-
-// Tange sitting in his note. O = body, K = eye
-private val NOTE_TANGE = listOf(
-    ".OO.....OO.",
-    "..OO...OO..",
-    "...OO.OO...",
-    "....OOO....",
-    "OOOOKOKOOOO",
-    "OOOOOOOOOOO",
-    "....OOO....",
-    "...OO.OO...",
-    "..OO...OO..",
-    ".OO.....OO."
-)
 
 @Composable
 private fun Handle(hideDirection: Float, set: (Boolean) -> Unit, toggle: () -> Unit) {
@@ -124,6 +109,10 @@ fun Editor(
     var pull by remember { mutableStateOf(Offset.Zero) }
     val apps = remember { lazy { installedApps(context) } }
     val edit = remember { RichEditText(context).apply { current = start.font } }
+    val noteTange = remember {
+        TangeView(context, (10 * context.resources.displayMetrics.density).toInt(), 0)
+    }
+    val lookUp = remember { Runnable { noteTange.look(0, 0) } }
     val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         toggleTange(context)
     }
@@ -154,6 +143,12 @@ fun Editor(
         dirty = true
         edit.removeCallbacks(saver)
         edit.postDelayed(saver, 800)
+    }
+    // Tange looks down at the note while you write
+    fun watch() {
+        noteTange.look(0, 1)
+        noteTange.removeCallbacks(lookUp)
+        noteTange.postDelayed(lookUp, 1500)
     }
     fun go(n: Int) { save(); page = n; show() }
     fun close() {
@@ -278,7 +273,7 @@ fun Editor(
     }
 
     remember {
-        edit.changed = { later(); tick++; line = edit.cursorLine() }
+        edit.changed = { later(); tick++; line = edit.cursorLine(); watch() }
         edit.cursorChanged = { line = edit.cursorLine() }
         edit.onRun = { runLine(it) }
         edit.moved = { tick++ }
@@ -427,8 +422,10 @@ fun Editor(
                     }
                     if (isTange) {
                         val density = LocalDensity.current
-                        val tw = with(density) { 110.dp.roundToPx() }
-                        val th = with(density) { 100.dp.roundToPx() }
+                        val tw = noteTange.cell * 11
+                        val th = noteTange.cell * 10
+                        val wide = with(density) { tw.toDp() }
+                        val tall = with(density) { th.toDp() }
                         // Middle of the page, or just under the text once it reaches him
                         fun place(): IntOffset {
                             tick
@@ -437,34 +434,38 @@ fun Editor(
                             return IntOffset((w - tw) / 2, y)
                         }
                         if (out) Column(
-                            Modifier.offset { place() }.size(110.dp, 100.dp),
+                            Modifier.offset { place() }.size(wide, tall),
                             Arrangement.Center, Alignment.CenterHorizontally
                         ) {
                             Text("Tange is out", style = MaterialTheme.typography.labelSmall)
                             TextButton({ sendHome() }) { Text("Call back") }
-                        } else Canvas(
+                        } else Box(
                             Modifier
                                 .offset { place() + IntOffset(pull.x.roundToInt(), pull.y.roundToInt()) }
-                                .size(110.dp, 100.dp)
+                                .size(wide, tall)
+                                .pointerInput(Unit) { detectTapGestures { noteTange.pet() } }
                                 .pointerInput(Unit) {
                                     detectDragGestures(
                                         onDragEnd = {
                                             if (pull.getDistance() > 60.dp.toPx()) bringOut()
                                             pull = Offset.Zero
+                                            noteTange.look(0, 0)
                                         },
-                                        onDragCancel = { pull = Offset.Zero }
-                                    ) { change, amount -> change.consume(); pull += amount }
+                                        onDragCancel = {
+                                            pull = Offset.Zero
+                                            noteTange.look(0, 0)
+                                        }
+                                    ) { change, amount ->
+                                        change.consume()
+                                        pull += amount
+                                        noteTange.look(
+                                            if (amount.x > 2) 1 else if (amount.x < -2) -1 else 0,
+                                            if (amount.y > 2) 1 else if (amount.y < -2) -1 else 0
+                                        )
+                                    }
                                 }
                         ) {
-                            val cell = size.width / 11
-                            NOTE_TANGE.forEachIndexed { y, row ->
-                                row.forEachIndexed { x, c ->
-                                    if (c != '.') drawRect(
-                                        if (c == 'K') Color.Black else Color(0xFFD77757),
-                                        Offset(x * cell, y * cell), Size(cell, cell)
-                                    )
-                                }
-                            }
+                            AndroidView(factory = { noteTange })
                         }
                     }
                 }
