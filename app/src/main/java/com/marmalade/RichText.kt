@@ -26,10 +26,12 @@ const val MARK_MASK = 7 shl 6
 // Bit 31 says bits 9-14 hold a text size. Without it, bits 9 and up hold a picture number.
 const val SIZED = Int.MIN_VALUE
 const val SIZE_MASK = SIZED or (63 shl 9)
+// Bit 30 says the letter was written with Tange
+const val WITH_TANGE = 1 shl 30
 const val NORMAL_SIZE = 17
 val MARKS = intArrayOf(0, 0x80FFD60A.toInt(), 0x80FF8A3D.toInt(), 0x8034C759.toInt(), 0x80FF5C8A.toInt())
 
-fun imageOf(f: Int) = if (f < 0) 0 else f shr 9
+fun imageOf(f: Int) = if (f < 0) 0 else (f and WITH_TANGE.inv()) shr 9
 fun sizeOf(f: Int) = if (f < 0) (f ushr 9) and 63 else NORMAL_SIZE
 
 private var spPixels = 1f
@@ -49,10 +51,11 @@ fun loadFaces(context: Context): List<Typeface> {
 
 private interface Mine
 
-private class Look(val face: Typeface, val f: Int) : MetricAffectingSpan(), Mine {
+private class Look(val face: Typeface, val f: Int, val ink: Int) : MetricAffectingSpan(), Mine {
     private fun apply(p: TextPaint) {
         p.typeface = face
         if (f < 0) p.textSize = sizeOf(f) * spPixels
+        if (ink != 0 && f and WITH_TANGE != 0) p.color = ink
         p.isFakeBoldText = f and BOLD != 0
         p.textSkewX = if (f and ITALIC != 0) -0.25f else 0f
         p.isUnderlineText = f and UNDER != 0
@@ -141,7 +144,8 @@ fun replaceAll(text: String, formats: List<Int>, find: String, value: String): R
 private fun isMono(formats: List<Int>, start: Int) =
     start + 4 <= formats.size && (start until start + 4).all { formats[it] and FONT_MASK == MONO }
 
-fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to: Int) {
+// ink is the color for letters written with Tange. 0 means the normal text color.
+fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to: Int, ink: Int = 0) {
     e.getSpans(from, to, Mine::class.java).forEach { e.removeSpan(it) }
     var a = from
     while (a < to) {
@@ -149,7 +153,7 @@ fun paint(e: Spannable, formats: List<Int>, faces: List<Typeface>, from: Int, to
         val f = formats[a]
         var b = a + 1
         while (e[a] != '\uFFFC' && b < to && formats[b] == f && e[b] != '\n' && e[b] != '\uFFFC') b++
-        e.setSpan(Look(faces[f and FONT_MASK], f), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        e.setSpan(Look(faces[f and FONT_MASK], f, ink), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         val mark = (f and MARK_MASK) shr 6
         if (mark > 0) e.setSpan(Mark(MARKS[mark]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         if (e[a] == '\uFFFC') imageSpanDrawable(imageOf(f))?.let {
@@ -186,6 +190,10 @@ class RichEditText(context: Context) : EditText(context) {
     private var lastSnap = 0L
     private var pressed = -1
     var current = 0
+    // True on Tange's paper, so new letters remember they were written with him
+    var withTange = false
+    // Set before load()
+    var tangeInk = 0
     var changed: () -> Unit = {}
     var edited: (at: Int, removed: Int, added: Int) -> Unit = { _, _, _ -> }
     var moved: (() -> Unit)? = null
@@ -223,7 +231,7 @@ class RichEditText(context: Context) : EditText(context) {
                 val gone = removed.length - p - q
                 val new = added.length - p - q
                 if (gone > 0) formats.subList(start + p, start + p + gone).clear()
-                if (new > 0) formats.addAll(start + p, List(new) { current })
+                if (new > 0) formats.addAll(start + p, List(new) { stamp(current) })
                 edited(start + p, gone, new)
                 from = start
                 to = start + count
@@ -236,6 +244,8 @@ class RichEditText(context: Context) : EditText(context) {
             }
         })
     }
+
+    private fun stamp(f: Int) = if (withTange) f or WITH_TANGE else f and WITH_TANGE.inv()
 
     // Keeps formatting and pictures when copying inside the app
     override fun onTextContextMenuItem(id: Int): Boolean {
@@ -251,7 +261,7 @@ class RichEditText(context: Context) : EditText(context) {
             if (clipText.isNotEmpty() && pasted == clipText && length() - (b - a) + clipText.length <= MAX_CHARS) {
                 remember()
                 editableText.replace(a, b, clipText)
-                clipFormats.forEachIndexed { i, f -> formats[a + i] = f }
+                clipFormats.forEachIndexed { i, f -> formats[a + i] = stamp(f) }
                 redraw(a, a + clipText.length)
                 setSelection(a + clipText.length)
                 changed()
@@ -334,12 +344,12 @@ class RichEditText(context: Context) : EditText(context) {
         val a = TextUtils.lastIndexOf(e, '\n', from.coerceAtMost(e.length) - 1) + 1
         var b = TextUtils.indexOf(e, '\n', to.coerceAtMost(e.length))
         if (b < 0) b = e.length
-        paint(e, formats, faces, a, b)
+        paint(e, formats, faces, a, b, tangeInk)
     }
 
     private fun put(value: String) {
         val styled = SpannableStringBuilder(value)
-        paint(styled, formats, faces, 0, styled.length)
+        paint(styled, formats, faces, 0, styled.length, tangeInk)
         setText(styled)
         post { moved?.invoke() }
     }
