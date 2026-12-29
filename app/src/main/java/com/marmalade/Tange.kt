@@ -69,6 +69,47 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
             invalidate()
         }
     private val brush = Paint()
+    private var shut = false
+    private var happy = false
+    private var lookX = 0
+    private var lookY = 0
+
+    private val blink: Runnable = object : Runnable {
+        override fun run() {
+            shut = !shut
+            invalidate()
+            postDelayed(this, if (shut) 140L else (2500L..5500L).random())
+        }
+    }
+    private val calm = Runnable {
+        happy = false
+        invalidate()
+    }
+
+    fun pet() {
+        happy = true
+        invalidate()
+        removeCallbacks(calm)
+        postDelayed(calm, 1200)
+    }
+
+    fun look(x: Int, y: Int) {
+        if (x == lookX && y == lookY) return
+        lookX = x
+        lookY = y
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        postDelayed(blink, 2000)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(blink)
+        removeCallbacks(calm)
+        super.onDetachedFromWindow()
+    }
 
     fun widthFor(s: Side) = when (s) {
         Side.LEFT, Side.RIGHT -> 2 * cell + pad
@@ -89,6 +130,23 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
         if (Build.VERSION.SDK_INT >= 29) systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
     }
 
+    private fun square(canvas: Canvas, x: Float, y: Float, w: Float, h: Float) =
+        canvas.drawRect(x, y, x + w, y + h, brush)
+
+    private fun drawEye(canvas: Canvas, x: Float, y: Float) {
+        val bit = cell / 3f
+        brush.color = 0xFF000000.toInt()
+        when {
+            happy -> {
+                square(canvas, x + bit, y + bit / 2, bit, bit)
+                square(canvas, x, y + bit * 1.5f, bit, bit)
+                square(canvas, x + bit * 2, y + bit * 1.5f, bit, bit)
+            }
+            shut -> square(canvas, x, y + bit, cell.toFloat(), bit)
+            else -> square(canvas, x + lookX * bit, y + lookY * bit, cell.toFloat(), cell.toFloat())
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         val art = when (side) {
             Side.FREE -> FREE_ART
@@ -101,14 +159,18 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
         val dy = if (side == Side.BOTTOM) pad else 0
         canvas.save()
         if (side == Side.FREE) canvas.scale(1f, squash, width / 2f, height.toFloat())
+        // Body first, then the eyes on top
+        brush.color = SKIN
         art.forEachIndexed { y, row ->
             row.forEachIndexed { x, c ->
-                if (c != '.') {
-                    brush.color = if (c == 'K') 0xFF000000.toInt() else SKIN
-                    val left = (dx + x * cell).toFloat()
-                    val top = (dy + y * cell).toFloat()
-                    canvas.drawRect(left, top, left + cell, top + cell, brush)
-                }
+                if (c != '.') square(
+                    canvas, (dx + x * cell).toFloat(), (dy + y * cell).toFloat(), cell.toFloat(), cell.toFloat()
+                )
+            }
+        }
+        art.forEachIndexed { y, row ->
+            row.forEachIndexed { x, c ->
+                if (c == 'K') drawEye(canvas, (dx + x * cell).toFloat(), (dy + y * cell).toFloat())
             }
         }
         canvas.restore()
@@ -118,7 +180,7 @@ private class TangeView(context: Context, val cell: Int, val pad: Int) : View(co
 // Brings Tange out, or sends him home if he's already out
 fun toggleTange(context: Context) {
     if (!android.provider.Settings.canDrawOverlays(context)) {
-        Toast.makeText(context, "Allow Marmalade to display over other apps, then tap Tange again", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "Allow Marmalade to display over other apps, then try again", Toast.LENGTH_LONG).show()
         context.startActivity(
             Intent(
                 android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -223,10 +285,14 @@ class TangeService : Service() {
         var startY = 0f
         var touchX = 0f
         var touchY = 0f
+        var lastX = 0f
+        var lastY = 0f
         var moved = false
         var from = Side.FREE
         val trail = ArrayDeque<Triple<Long, Float, Float>>()
         val slop = ViewConfiguration.get(this).scaledTouchSlop
+
+        fun direction(amount: Float) = if (amount > 2 * d) 1 else if (amount < -2 * d) -1 else 0
 
         view.setOnTouchListener { _, e ->
             when (e.actionMasked) {
@@ -234,26 +300,40 @@ class TangeService : Service() {
                     halt()
                     from = view.side
                     view.squash = 1f
-                    pop()
-                    startX = px
-                    startY = py
                     touchX = e.rawX
                     touchY = e.rawY
+                    lastX = e.rawX
+                    lastY = e.rawY
                     moved = false
                     trail.clear()
                     trail.add(Triple(e.eventTime, e.rawX, e.rawY))
-                    showHouse()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (hypot(e.rawX - touchX, e.rawY - touchY) > slop) moved = true
-                    px = (startX + e.rawX - touchX).coerceIn(0f, maxX())
-                    py = (startY + e.rawY - touchY).coerceIn(0f, maxY())
-                    move()
+                    if (!moved && hypot(e.rawX - touchX, e.rawY - touchY) > slop) {
+                        moved = true
+                        pop()
+                        startX = px
+                        startY = py
+                        touchX = e.rawX
+                        touchY = e.rawY
+                        showHouse()
+                    }
+                    if (moved) {
+                        px = (startX + e.rawX - touchX).coerceIn(0f, maxX())
+                        py = (startY + e.rawY - touchY).coerceIn(0f, maxY())
+                        move()
+                        val lookX = direction(e.rawX - lastX)
+                        val lookY = direction(e.rawY - lastY)
+                        if (lookX != 0 || lookY != 0) view.look(lookX, lookY)
+                    }
+                    lastX = e.rawX
+                    lastY = e.rawY
                     trail.add(Triple(e.eventTime, e.rawX, e.rawY))
                     while (trail.size > 1 && e.eventTime - trail.first().first > 100) trail.removeFirst()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     hideHouse()
+                    view.look(0, 0)
                     trail.add(Triple(e.eventTime, e.rawX, e.rawY))
                     while (trail.size > 1 && e.eventTime - trail.first().first > 100) trail.removeFirst()
                     val first = trail.first()
@@ -264,8 +344,12 @@ class TangeService : Service() {
                         py + view.heightFor(Side.FREE) / 2f > areaH - 170 * d &&
                         abs(px + view.widthFor(Side.FREE) / 2f - areaW / 2f) < 80 * d
                     when {
+                        !moved -> {
+                            // A tap pets him
+                            if (e.actionMasked == MotionEvent.ACTION_UP) view.pet()
+                            if (from == Side.FREE) fall() else stick(from)
+                        }
                         e.actionMasked == MotionEvent.ACTION_UP && atHouse -> stopSelf()
-                        !moved && from != Side.FREE -> stick(from)
                         else -> release(speedX, speedY)
                     }
                 }
@@ -331,8 +415,16 @@ class TangeService : Service() {
     }
 
     private fun release(speedX: Float, speedY: Float) {
+        val flick = 700 * d
+        // Touching a wall: he holds on unless flicked away from it
+        val touching = 8 * d
+        when {
+            px <= touching && speedX < flick -> return stick(Side.LEFT)
+            maxX() - px <= touching && speedX > -flick -> return stick(Side.RIGHT)
+            py <= touching && speedY < flick -> return stick(Side.TOP)
+        }
         // A flick sends him flying
-        if (hypot(speedX, speedY) > 700 * d) {
+        if (hypot(speedX, speedY) > flick) {
             vx = speedX.coerceIn(-2500 * d, 2500 * d)
             vy = speedY.coerceIn(-2500 * d, 2500 * d)
             startFlying()
