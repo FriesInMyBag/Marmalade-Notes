@@ -13,17 +13,25 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
+import android.view.ContextThemeWrapper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
@@ -54,6 +62,13 @@ private val LEFT_ART = BOTTOM_ART[0].map { "O$it" }
 private val RIGHT_ART = BOTTOM_ART[0].map { "${it}O" }
 
 enum class TangeSide { FREE, BOTTOM, TOP, LEFT, RIGHT }
+
+// Keeps the note in the app and the paper from overwriting each other
+object TangeLink {
+    var saveApp: (() -> Unit)? = null
+    var loadApp: (() -> Unit)? = null
+    var loadPaper: (() -> Unit)? = null
+}
 
 // pad = invisible extra space so flat Tange is easy to grab
 class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
@@ -196,6 +211,306 @@ class TangeView(context: Context, val cell: Int, val pad: Int) : View(context) {
     }
 }
 
+// Tange holding his white paper
+@SuppressLint("ClickableViewAccessibility")
+private class TangePaper(
+    base: Context,
+    private val id: Long,
+    private val areaW: Int,
+    private val areaH: Int,
+    private val onFold: () -> Unit,
+    private val onFull: (Int) -> Unit
+) {
+    private val context = ContextThemeWrapper(base, android.R.style.Theme_Material_Light_NoActionBar)
+    private val windows = base.getSystemService(WindowManager::class.java)
+    private val keyboard = base.getSystemService(InputMethodManager::class.java)
+    private val store = NoteStore(base.applicationContext)
+    private val d = base.resources.displayMetrics.density
+
+    private val cell = (10 * d).toInt()
+    private val width = minOf((areaW * 0.78f).toInt(), (380 * d).toInt())
+    private val sheetH = maxOf((areaH * 0.3f).toInt(), (170 * d).toInt())
+    private val height = 7 * cell + sheetH
+
+    private var x = (areaW - width) / 2
+    private var restY = ((areaH - height) / 2).coerceAtLeast(0)
+    private var focused = false
+    private var dirty = false
+    private var num = 1
+    private var uid = 0L
+    private var boxes = emptyList<LinkBox>()
+
+    private val edit = RichEditText(context)
+    private val holder = TangeView(context, cell, 0)
+    private val title = TextView(context)
+    private val pages = TextView(context)
+    private val lookAway = Runnable { holder.look(0, 0) }
+    private val saver = Runnable { save() }
+
+    private val root: FrameLayout = object : FrameLayout(context) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            // A touch somewhere else gives the keyboard back to that app
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                rest()
+                return true
+            }
+            return super.dispatchTouchEvent(event)
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) rest()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
+    private val baseFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+
+    private val spot = WindowManager.LayoutParams(
+        width, height,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+    }
+
+    private fun dp(v: Int) = (v * d).toInt()
+
+    private fun button(label: String, action: () -> Unit) = TextView(context).apply {
+        text = label
+        textSize = 20f
+        setTextColor(0xFF000000.toInt())
+        gravity = Gravity.CENTER
+        setOnClickListener { action() }
+    }
+
+    fun open() {
+        val sheet = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xFFFFFFFF.toInt())
+                setStroke(dp(1), 0xFFDDDDDD.toInt())
+            }
+        }
+        // The middle of the top row is left empty for his legs
+        val head = LinearLayout(context)
+        head.addView(button("✕") { onFold() }, LinearLayout.LayoutParams(dp(44), dp(34)))
+        head.addView(View(context), LinearLayout.LayoutParams(0, dp(34), 1f))
+        head.addView(button("⤢") {
+            save()
+            onFull(num)
+        }, LinearLayout.LayoutParams(dp(44), dp(34)))
+        sheet.addView(head)
+
+        val bar = LinearLayout(context)
+        bar.gravity = Gravity.CENTER_VERTICAL
+        title.apply {
+            textSize = 15f
+            setTextColor(0xFF000000.toInt())
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), 0, 0, 0)
+        }
+        pages.apply {
+            textSize = 12f
+            setTextColor(0xFF000000.toInt())
+        }
+        bar.addView(title, LinearLayout.LayoutParams(0, dp(32), 1f))
+        bar.addView(button("‹") { turn(-1) }, LinearLayout.LayoutParams(dp(36), dp(32)))
+        bar.addView(pages)
+        bar.addView(button("›") { turn(1) }, LinearLayout.LayoutParams(dp(36), dp(32)))
+        sheet.addView(bar)
+
+        edit.apply {
+            withTange = true
+            current = store.note(id).font
+            setTextColor(0xFF000000.toInt())
+            setHintTextColor(0x66000000)
+            setPadding(dp(12), dp(4), dp(12), dp(12))
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            changed = { later() }
+            cursorChanged = { watch() }
+            edited = { at, removed, added ->
+                boxes.forEach {
+                    if (it.anchor >= at + removed) it.anchor += added - removed
+                    else if (it.anchor > at) it.anchor = at
+                }
+            }
+            onRun = { at ->
+                val command = parseCommand(lineAt(at))
+                if (command?.name == "calc") calculate(command.arg)?.let { answer(at, it) }
+                else Toast.makeText(context, "Open the full app to run this", Toast.LENGTH_SHORT).show()
+            }
+        }
+        var downX = 0f
+        var downY = 0f
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        edit.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                downX = e.rawX
+                downY = e.rawY
+            }
+            // A tap starts writing, a swipe only scrolls
+            if (e.actionMasked == MotionEvent.ACTION_UP && !focused &&
+                hypot(e.rawX - downX, e.rawY - downY) <= slop
+            ) wake()
+            false
+        }
+        sheet.addView(edit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        root.addView(sheet, FrameLayout.LayoutParams(width, sheetH).apply { topMargin = 7 * cell })
+        root.addView(holder, FrameLayout.LayoutParams(11 * cell, 10 * cell, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        drags(holder, true)
+        drags(head.getChildAt(1), false)
+
+        load(store.pageCount(id))
+        edit.setSelection(edit.length())
+        spot.x = x
+        spot.y = restY
+        windows.addView(root, spot)
+        TangeLink.loadPaper = { reload() }
+    }
+
+    private fun drags(view: View, pets: Boolean) {
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        view.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = spot.x
+                    startY = spot.y
+                    touchX = e.rawX
+                    touchY = e.rawY
+                    moved = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - touchX
+                    val dy = e.rawY - touchY
+                    if (hypot(dx, dy) > slop) moved = true
+                    if (moved) {
+                        x = (startX + dx.toInt()).coerceIn(0, (areaW - width).coerceAtLeast(0))
+                        restY = (startY + dy.toInt()).coerceIn(0, (areaH - height).coerceAtLeast(0))
+                        place(restY)
+                        holder.look(if (dx > slop) 1 else if (dx < -slop) -1 else 0, if (dy > slop) 1 else if (dy < -slop) -1 else 0)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    holder.look(0, 0)
+                    if (!moved && pets) holder.pet()
+                }
+            }
+            true
+        }
+    }
+
+    private fun place(y: Int) {
+        spot.x = x
+        spot.y = y
+        windows.updateViewLayout(root, spot)
+    }
+
+    // Takes the keyboard, and moves up out of its way
+    private fun wake() {
+        TangeLink.saveApp?.invoke()
+        focused = true
+        spot.flags = baseFlags
+        place(minOf(restY, (areaH * 0.52f).toInt() - height).coerceAtLeast(0))
+        edit.postDelayed({
+            edit.requestFocus()
+            keyboard.showSoftInput(edit, 0)
+        }, 200)
+    }
+
+    private fun rest() {
+        if (!focused) return
+        focused = false
+        keyboard.hideSoftInputFromWindow(root.windowToken, 0)
+        edit.clearFocus()
+        spot.flags = baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        place(restY)
+        save()
+    }
+
+    // His eyes follow what you write
+    private fun watch() {
+        val layout = edit.layout ?: return
+        if (!focused || edit.width == 0) return
+        val at = edit.selectionStart.coerceIn(0, edit.length())
+        val where = (edit.totalPaddingLeft + layout.getPrimaryHorizontal(at)) / edit.width
+        holder.look(if (where < 0.35f) -1 else if (where > 0.65f) 1 else 0, 1)
+        holder.removeCallbacks(lookAway)
+        holder.postDelayed(lookAway, 4000)
+    }
+
+    private fun label() {
+        title.text = store.note(id).title.ifBlank { "Tange's Note" }
+        pages.text = "$num/${store.pageCount(id)}"
+    }
+
+    private fun load(n: Int) {
+        val page = store.page(id, n)
+        num = n
+        uid = page.uid
+        boxes = store.boxes(uid)
+        edit.load(page.text, page.spans, store.note(id).font)
+        label()
+    }
+
+    private fun turn(step: Int) {
+        save()
+        val next = num + step
+        if (next in 1..store.pageCount(id)) load(next)
+    }
+
+    // The note changed in the app
+    private fun reload() {
+        if (dirty) return
+        val n = store.pageNum(uid).takeIf { it > 0 } ?: store.pageCount(id)
+        val page = store.page(id, n)
+        num = n
+        if (page.uid != uid || page.text != edit.text.toString() || page.spans != edit.encode()) {
+            val at = edit.selectionStart
+            load(n)
+            edit.setSelection(at.coerceIn(0, edit.length()))
+        } else label()
+    }
+
+    private fun later() {
+        dirty = true
+        edit.removeCallbacks(saver)
+        edit.postDelayed(saver, 500)
+    }
+
+    private fun save() {
+        edit.removeCallbacks(saver)
+        if (!dirty) return
+        val n = store.pageNum(uid)
+        if (n > 0) {
+            store.save(id, store.note(id).title, n, edit.text.toString(), edit.encode())
+            boxes.forEach { store.moveBox(it) }
+        }
+        dirty = false
+        TangeLink.loadApp?.invoke()
+    }
+
+    fun close() {
+        save()
+        TangeLink.loadPaper = null
+        keyboard.hideSoftInputFromWindow(root.windowToken, 0)
+        windows.removeView(root)
+        store.close()
+    }
+}
+
 // Brings Tange out, or sends him home if he's already out
 fun toggleTange(context: Context) {
     if (!android.provider.Settings.canDrawOverlays(context)) {
@@ -220,6 +535,9 @@ class TangeService : Service() {
     private var tange: TangeView? = null
     private var house: View? = null
     private var probe: View? = null
+    private var paper: TangePaper? = null
+    // True while the small Tange is on screen (not holding the paper)
+    private var floating = false
     private lateinit var spot: WindowManager.LayoutParams
     private val windows by lazy { getSystemService(WindowManager::class.java) }
     private val handler = Handler(Looper.getMainLooper())
@@ -282,7 +600,7 @@ class TangeService : Service() {
             val resized = r - l != oldR - oldL || b - t != oldB - oldT
             // Screen rotated or bars changed: stick to the new border
             if (resized && oldR > oldL) handler.post {
-                tange?.let { if (it.side != TangeSide.FREE) stick(it.side) }
+                tange?.let { if (floating && it.side != TangeSide.FREE) stick(it.side) }
             }
         }
         windows.addView(view, full)
@@ -306,6 +624,7 @@ class TangeService : Service() {
         var touchY = 0f
         var lastX = 0f
         var lastY = 0f
+        var lastTap = 0L
         var moved = false
         var from = TangeSide.FREE
         val trail = ArrayDeque<Triple<Long, Float, Float>>()
@@ -364,9 +683,19 @@ class TangeService : Service() {
                         abs(px + view.widthFor(TangeSide.FREE) / 2f - areaW / 2f) < 80 * d
                     when {
                         !moved -> {
-                            // A tap pets him
-                            if (e.actionMasked == MotionEvent.ACTION_UP) view.pet()
-                            if (from == TangeSide.FREE) fall() else stick(from)
+                            val tapped = e.actionMasked == MotionEvent.ACTION_UP
+                            if (tapped && e.eventTime - lastTap < 350) {
+                                // Double tap: he brings the paper
+                                lastTap = 0
+                                comeToMiddle()
+                            } else {
+                                // A tap pets him
+                                if (tapped) {
+                                    view.pet()
+                                    lastTap = e.eventTime
+                                }
+                                if (from == TangeSide.FREE) fall() else stick(from)
+                            }
                         }
                         e.actionMasked == MotionEvent.ACTION_UP && atHouse -> stopSelf()
                         else -> release(speedX, speedY)
@@ -377,7 +706,77 @@ class TangeService : Service() {
         }
         windows.addView(view, spot)
         tange = view
+        floating = true
         out = true
+        fall()
+    }
+
+    private fun noteId(): Long {
+        val id = getSharedPreferences("ui", Context.MODE_PRIVATE).getLong("tangeNote", 0L)
+        val store = NoteStore(applicationContext)
+        val there = id > 0 && store.exists(id)
+        store.close()
+        return if (there) id else 0L
+    }
+
+    private fun comeToMiddle() {
+        val view = tange ?: return
+        if (noteId() == 0L) {
+            Toast.makeText(this, "Write run/ Tange in a note first", Toast.LENGTH_SHORT).show()
+            stick(view.side)
+            return
+        }
+        halt()
+        pop()
+        val fromX = px
+        val fromY = py
+        val toX = maxX() / 2
+        val toY = maxY() / 2
+        var step = 0
+        handler.post(object : Runnable {
+            override fun run() {
+                step++
+                val left = 1f - step / 14f
+                val t = 1f - left * left
+                px = fromX + (toX - fromX) * t
+                py = fromY + (toY - fromY) * t
+                move()
+                if (step < 14) handler.postDelayed(this, 16) else openPaper()
+            }
+        })
+    }
+
+    private fun openPaper() {
+        val view = tange ?: return
+        val id = noteId()
+        if (id == 0L || paper != null) return
+        TangeLink.saveApp?.invoke()
+        windows.removeView(view)
+        floating = false
+        paper = TangePaper(this, id, areaW, areaH, { fold() }) { page ->
+            fold()
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .putExtra("note", id)
+                    .putExtra("page", page)
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+            )
+        }.also { it.open() }
+    }
+
+    // Puts the paper away
+    private fun fold() {
+        val view = tange ?: return
+        paper?.close() ?: return
+        paper = null
+        px = px.coerceIn(0f, maxX())
+        spot.x = px.roundToInt()
+        spot.y = py.roundToInt()
+        windows.addView(view, spot)
+        floating = true
         fall()
     }
 
@@ -393,6 +792,7 @@ class TangeService : Service() {
 
     private fun move() {
         val view = tange ?: return
+        if (!floating) return
         spot.x = px.roundToInt()
         spot.y = py.roundToInt()
         windows.updateViewLayout(view, spot)
@@ -539,7 +939,10 @@ class TangeService : Service() {
     override fun onDestroy() {
         halt()
         hideHouse()
-        tange?.let { windows.removeView(it) }
+        paper?.close()
+        paper = null
+        if (floating) tange?.let { windows.removeView(it) }
+        floating = false
         tange = null
         probe?.let { windows.removeView(it) }
         probe = null
