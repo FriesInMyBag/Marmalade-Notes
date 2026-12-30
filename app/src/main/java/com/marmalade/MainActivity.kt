@@ -2,6 +2,7 @@
 
 package com.marmalade
 
+import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
 import android.widget.Toast
@@ -23,14 +24,38 @@ import androidx.compose.ui.unit.dp
 data class Target(val note: Long, val page: Int = 1, val word: Int = 0)
 
 class MainActivity : ComponentActivity() {
+    // A note that something outside the app asked to open
+    private var request by mutableStateOf<Target?>(null)
+
+    private fun read(intent: Intent) {
+        val note = intent.getLongExtra("note", 0L)
+        if (note > 0) request = Target(note, intent.getIntExtra("page", 1))
+        intent.removeExtra("note")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        read(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val store = NoteStore(applicationContext)
+        if (savedInstanceState == null) read(intent)
         setContent {
             var fonts by remember { mutableStateOf(loadFonts(this)) }
             var stack by remember { mutableStateOf(listOf<Target>()) }
             var settings by remember { mutableStateOf(false) }
+            LaunchedEffect(request) {
+                request?.let {
+                    if (store.exists(it.note)) {
+                        settings = false
+                        stack = listOf(it)
+                    }
+                    request = null
+                }
+            }
             MarmaladeTheme(fonts) {
                 val top = stack.lastOrNull()
                 when {
@@ -104,4 +129,4 @@ fun Settings(onFontsChanged: () -> Unit, onBack: () -> Unit) {
             }
         }
     }
-} 
+}
