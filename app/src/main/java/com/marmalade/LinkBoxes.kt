@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
@@ -39,6 +40,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
+
+private val BoxGrey = Color(0xFF9E9E9E)
 
 private fun ordinal(n: Int) = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) {
     1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th"
@@ -81,7 +84,6 @@ private fun lens(
     small = Bitmap.createScaledBitmap(small, w / 4, h / 4, true)
     small = Bitmap.createScaledBitmap(small, w / 7, h / 7, true)
     val blur = Bitmap.createScaledBitmap(small, w, h, true).copy(Bitmap.Config.ARGB_8888, true)
-
     val gradient = RadialGradient(
         0f, 0f, 1f, intArrayOf(-0x1000000, -0x1000000, 0), floatArrayOf(0f, 0.4f, 1f), Shader.TileMode.CLAMP
     )
@@ -126,7 +128,7 @@ fun linkPicture(store: NoteStore, box: LinkBox, face: Typeface, w: Int, h: Int, 
 private fun Knob(label: String, modifier: Modifier) {
     Box(
         modifier.size(32.dp).background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
-            .border(1.dp, MaterialTheme.colorScheme.primary, CircleShape),
+            .border(1.dp, BoxGrey, CircleShape),
         contentAlignment = Alignment.Center
     ) { Text(label) }
 }
@@ -153,7 +155,6 @@ fun LinkCard(
     val flipNow by rememberUpdatedState({ beforeFlip(); flipped = !flipped })
     val turn by animateFloatAsState(if (flipped) 180f else 0f, spring(0.7f, 200f), label = "turn")
     val tilt by animateFloatAsState(if (isImage || collapsed) 0f else if (dragging) 18f else 7f, label = "tilt")
-
     val (wide, tall) = boxSize(isImage, bw, bh, ratio, areaW / density.density)
     val shownW = if (collapsed) 52f else wide
     val shownH = if (collapsed) 36f else tall
@@ -161,7 +162,6 @@ fun LinkCard(
     val h = with(density) { tall.dp.roundToPx() }
     val tab = with(density) { 52.dp.roundToPx() }
     val maxX = (areaW - w).coerceAtLeast(0).toFloat()
-
     fun restingY() = edit.lineY(box.anchor) + box.dy * density.density
     fun shrink(value: Boolean) {
         collapsed = value
@@ -169,9 +169,7 @@ fun LinkCard(
         controls = false
         prefs.edit().putBoolean("c${box.id}", value).apply()
     }
-
     val shape = RoundedCornerShape(if (isImage) 12.dp else 18.dp)
-
     Box(
         Modifier
             .offset {
@@ -208,10 +206,10 @@ fun LinkCard(
             .graphicsLayer { rotationY = turn; rotationX = tilt; cameraDistance = 14 * density.density }
     ) {
         if (collapsed) Box(
-            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary, shape),
+            Modifier.fillMaxSize().background(BoxGrey, shape),
             contentAlignment = Alignment.Center
         ) {
-            Text(if (isImage) "Pic" else "Link", color = MaterialTheme.colorScheme.onPrimary)
+            Text(if (isImage) "Pic" else "Link", color = Color.White)
         } else if (isImage) {
             Box(Modifier.fillMaxSize().shadow(6.dp, shape).clip(shape).background(MaterialTheme.colorScheme.surfaceVariant)) {
                 if (photo != null) Image(photo.asImageBitmap(), "Picture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -231,10 +229,10 @@ fun LinkCard(
             val length = words(box.word).size
             val ink = MaterialTheme.colorScheme.onSurface.toArgb()
             val accent = MaterialTheme.colorScheme.primary.toArgb()
-            Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(MaterialTheme.colorScheme.primary, shape))
+            Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(BoxGrey, shape))
             Box(
                 Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+                    .border(1.dp, BoxGrey, shape),
                 contentAlignment = Alignment.Center
             ) {
                 if (turn <= 90f) {
@@ -297,7 +295,6 @@ fun LinkPicker(
     var choice by remember { mutableStateOf<Choice?>(null) }
     val notes = remember { store.list(false, "") }
     val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.statusBarsPadding().navigationBarsPadding().padding(12.dp)) {
