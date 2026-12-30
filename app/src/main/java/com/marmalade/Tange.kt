@@ -326,9 +326,10 @@ private class TangePaper(
         bar.addView(button("›") { turn(1) }, LinearLayout.LayoutParams(dp(36), dp(32)))
         sheet.addView(bar)
 
+        val font = store.note(id).font
         edit.apply {
             withTange = true
-            current = store.note(id).font
+            current = font
             setTextColor(0xFF000000.toInt())
             setHintTextColor(0x66000000)
             setPadding(dp(12), dp(4), dp(12), dp(12))
@@ -686,7 +687,7 @@ class TangeService : Service() {
                             val tapped = e.actionMasked == MotionEvent.ACTION_UP
                             if (tapped && e.eventTime - lastTap < 350) {
                                 // Double tap: he brings the paper
-                                lastTap = 0
+                                lastTap = 0L
                                 comeToMiddle()
                             } else {
                                 // A tap pets him
