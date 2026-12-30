@@ -109,7 +109,13 @@ fun Editor(
     var out by remember { mutableStateOf(TangeService.out) }
     var pull by remember { mutableStateOf(Offset.Zero) }
     val apps = remember { lazy { installedApps(context) } }
-    val edit = remember { RichEditText(context).apply { current = start.font } }
+    val edit = remember {
+        RichEditText(context).apply {
+            current = start.font
+            // In his note, what was written with him shows white
+            tangeInk = if (isTange) android.graphics.Color.WHITE else 0
+        }
+    }
     val noteTange = remember {
         TangeView(context, (10 * context.resources.displayMetrics.density).toInt(), 0)
     }
@@ -162,6 +168,18 @@ fun Editor(
             store.save(id, title, page, edit.text.toString(), edit.encode())
             boxes.forEach { store.moveBox(it) }
             dirty = false
+            if (isTange) TangeLink.loadPaper?.invoke()
+        }
+    }
+    // Something was written on Tange's paper
+    fun reload() {
+        count = store.pageCount(id)
+        page = page.coerceAtMost(count)
+        val p = store.page(id, page)
+        if (!dirty && (p.text != edit.text.toString() || p.spans != edit.encode())) {
+            val at = edit.selectionStart
+            show()
+            edit.setSelection(at.coerceIn(0, edit.length()))
         }
     }
     val saver = remember { Runnable { save(); measure() } }
@@ -189,7 +207,6 @@ fun Editor(
         textSize = value.coerceIn(10, 48)
         act { edit.resize(textSize) }
     }
-
     fun named(name: String) = store.list(false, "").firstOrNull { it.title.equals(name, true) }
     fun open(note: Long) {
         save()
@@ -210,7 +227,6 @@ fun Editor(
             if (found == null) toast("No note called $arg") else open(found.id)
         }
     }
-
     fun bringOut() {
         save()
         if (TangeService.out) toast("Tange is already out")
@@ -239,7 +255,6 @@ fun Editor(
             open(made)
         }
     }
-
     fun runLine(at: Int) {
         val command = parseCommand(edit.lineAt(at)) ?: return
         when {
@@ -250,7 +265,6 @@ fun Editor(
             else -> { save(); launchCommand(context, command) }
         }
     }
-
     fun findNext() {
         if (query.isEmpty()) return
         save()
@@ -267,7 +281,6 @@ fun Editor(
         }
         toast("Not found")
     }
-
     fun replaceEverywhere() {
         if (query.isEmpty()) return
         save()
@@ -286,9 +299,9 @@ fun Editor(
             done += result.hits.size
         }
         show()
+        if (isTange) TangeLink.loadPaper?.invoke()
         toast("Replaced $done" + if (skipped > 0) ". $skipped full pages skipped" else "")
     }
-
     val share = rememberShare(store, id, { save() }, { edit.width }) { image ->
         save()
         store.addBox(id, uid, 0, 0, "", image, edit.anchorAt(40))
@@ -324,7 +337,16 @@ fun Editor(
         }
     }
     DisposableEffect(Unit) {
+        if (isTange) {
+            TangeLink.saveApp = { save() }
+            TangeLink.loadApp = { reload() }
+        }
         onDispose {
+            save()
+            if (isTange) {
+                TangeLink.saveApp = null
+                TangeLink.loadApp = null
+            }
             edit.removeCallbacks(saver)
             edit.removeCallbacks(lookAtCursor)
         }
@@ -349,10 +371,8 @@ fun Editor(
         surfaceContainerHighest = Color(0xFF1A1A1A),
         secondaryContainer = Color(0xFF4A2A14), onSecondaryContainer = orange
     )
-
     MaterialTheme(colorScheme = colors) {
         val ink = MaterialTheme.colorScheme.onSurface.toArgb()
-
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding()) {
                 if (!hideTop) {
@@ -519,7 +539,6 @@ fun Editor(
                     Text("$textSize")
                     TextButton({ sizing = false }) { Text("Close") }
                 }
-
                 Handle(1f, { setBottom(it) }) { setBottom(!hideBottom) }
                 if (!hideBottom) {
                     Row(
@@ -617,6 +636,7 @@ fun Editor(
                 count = store.pageCount(id)
                 page = minOf(page, count)
                 show()
+                if (isTange) TangeLink.loadPaper?.invoke()
             }
             cleanImages(context, store)
             confirm = ""
