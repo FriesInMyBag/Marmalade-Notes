@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -31,14 +32,20 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.text.DateFormat
+import java.util.Date
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private val SKIN = 0xFFD77757.toInt()
+private val ORANGE = 0xFFFF8A3D.toInt()
+private val GREY = 0xFFF0F0F0.toInt()
 
 // O = body, K = black eye, . = empty
 private val FREE_ART = listOf(
@@ -230,12 +237,15 @@ private class TangePaper(
     private val cell = (10 * d).toInt()
     private val width = minOf((areaW * 0.78f).toInt(), (380 * d).toInt())
     private val sheetH = maxOf((areaH * 0.3f).toInt(), (170 * d).toInt())
-    private val height = 7 * cell + sheetH
+    private val rowH = (36 * d).toInt()
+    private var paperH = sheetH
+    private val height get() = 7 * cell + paperH
 
     private var x = (areaW - width) / 2
     private var restY = ((areaH - height) / 2).coerceAtLeast(0)
     private var focused = false
     private var dirty = false
+    private var toolsOpen = false
     private var num = 1
     private var uid = 0L
     private var boxes = emptyList<LinkBox>()
@@ -244,6 +254,11 @@ private class TangePaper(
     private val holder = TangeView(context, cell, 0)
     private val title = TextView(context)
     private val pages = TextView(context)
+    private val sheet = LinearLayout(context)
+    private val tools = LinearLayout(context)
+    private val slider = SeekBar(context)
+    private val sizeLabel = TextView(context)
+    private val refreshers = mutableListOf<() -> Unit>()
     private val lookAway = Runnable { holder.look(0, 0) }
     private val saver = Runnable { save() }
 
@@ -288,22 +303,173 @@ private class TangePaper(
         setOnClickListener { action() }
     }
 
-    fun open() {
-        val sheet = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(0xFFFFFFFF.toInt())
-                setStroke(dp(1), 0xFFDDDDDD.toInt())
+    // A rounded tool button. "ring" marks it with an outline so its own color stays visible.
+    private fun chip(
+        label: String, fill: Int = GREY, ring: Boolean = false,
+        on: () -> Boolean = { false }, action: () -> Unit
+    ): TextView {
+        val view = TextView(context)
+        view.text = label
+        view.textSize = 13f
+        view.setTextColor(0xFF000000.toInt())
+        view.gravity = Gravity.CENTER
+        view.minWidth = dp(34)
+        view.setPadding(dp(10), 0, dp(10), 0)
+        view.setOnClickListener {
+            action()
+            refresh()
+        }
+        refreshers.add {
+            val active = on()
+            view.background = GradientDrawable().apply {
+                cornerRadius = 15 * d
+                setColor(if (active && !ring) ORANGE else fill)
+                if (active && ring) setStroke(dp(2), 0xFF000000.toInt())
             }
+        }
+        return view
+    }
+
+    private fun refresh() = refreshers.forEach { it() }
+
+    private fun spaced() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30))
+        .apply { marginEnd = dp(6) }
+
+    // A row of tools that scrolls sideways
+    private fun row(views: List<View>): View {
+        val line = LinearLayout(context)
+        line.gravity = Gravity.CENTER_VERTICAL
+        line.setPadding(dp(8), 0, dp(8), 0)
+        views.forEach { line.addView(it, spaced()) }
+        val scroll = HorizontalScrollView(context)
+        scroll.isHorizontalScrollBarEnabled = false
+        scroll.addView(line, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, rowH))
+        return scroll
+    }
+
+    private fun setSize(value: Int) {
+        val size = value.coerceIn(10, 48)
+        edit.resize(size)
+        showSize(size)
+        refresh()
+    }
+
+    private fun showSize(size: Int) {
+        slider.progress = size - 10
+        sizeLabel.text = "$size"
+    }
+
+    private fun selectWord() {
+        val at = edit.selectionStart.coerceAtLeast(0)
+        val hit = words(edit.text.toString()).lastOrNull { it.range.first <= at } ?: return
+        edit.setSelection(hit.range.first, hit.range.last + 1)
+    }
+
+    private fun addPage() {
+        save()
+        store.addPage(id)
+        load(store.pageCount(id))
+        TangeLink.loadApp?.invoke()
+    }
+
+    private fun buildTools() {
+        tools.orientation = LinearLayout.VERTICAL
+        tools.visibility = View.GONE
+
+        val fonts = SLOT_NAMES.mapIndexed { i, name ->
+            chip(name, on = { edit.current and FONT_MASK == i }) { edit.style(FONT_MASK, i) }
+        }
+        val styles = listOf("B" to BOLD, "I" to ITALIC, "U" to UNDER, "S" to STRIKE).map { (name, bit) ->
+            chip(name, on = { edit.current and bit != 0 }) { edit.toggle(bit) }
+        }
+        val normal = chip("D", on = { edit.current >= 0 }) {
+            edit.resize(0)
+            showSize(NORMAL_SIZE)
+        }
+        tools.addView(row(fonts + styles + normal), LinearLayout.LayoutParams(-1, rowH))
+
+        val sizes = LinearLayout(context)
+        sizes.gravity = Gravity.CENTER_VERTICAL
+        sizes.setPadding(dp(8), 0, dp(8), 0)
+        slider.max = 38
+        slider.progressTintList = ColorStateList.valueOf(ORANGE)
+        slider.thumbTintList = ColorStateList.valueOf(ORANGE)
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) setSize(progress + 10)
+            }
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
+        sizeLabel.setTextColor(0xFF000000.toInt())
+        sizeLabel.gravity = Gravity.CENTER
+        sizes.addView(chip("−") { setSize(slider.progress + 9) }, spaced())
+        sizes.addView(slider, LinearLayout.LayoutParams(0, rowH, 1f))
+        sizes.addView(chip("+") { setSize(slider.progress + 11) }, spaced())
+        sizes.addView(sizeLabel, LinearLayout.LayoutParams(dp(26), rowH))
+        tools.addView(sizes, LinearLayout.LayoutParams(-1, rowH))
+
+        val marks = listOf("No mark", "Yellow", "Orange", "Green", "Pink").mapIndexed { i, name ->
+            chip(
+                name, fill = if (i == 0) GREY else MARKS[i], ring = true,
+                on = { (edit.current and MARK_MASK) shr 6 == i }
+            ) { edit.style(MARK_MASK, i shl 6) }
+        }
+        val extras = listOf(
+            chip("Word") {
+                if (!focused) wake()
+                selectWord()
+            },
+            chip("All") {
+                if (!focused) wake()
+                edit.selectAll()
+            },
+            chip("Undo") { edit.undo() },
+            chip("Redo") { edit.redo() },
+            chip("☑ List") { edit.check() },
+            chip("Date") { edit.insert(DateFormat.getDateTimeInstance().format(Date())) },
+            chip("+ Page") { addPage() }
+        )
+        tools.addView(row(marks + extras), LinearLayout.LayoutParams(-1, rowH))
+    }
+
+    private fun toggleTools() {
+        toolsOpen = !toolsOpen
+        tools.visibility = if (toolsOpen) View.VISIBLE else View.GONE
+        if (toolsOpen) {
+            showSize(edit.sizeHere())
+            refresh()
+        }
+        fit()
+    }
+
+    // Sets the paper's height and keeps it on screen, above the keyboard while writing
+    private fun fit() {
+        val bottom = if (focused) (areaH * 0.52f).toInt() else areaH
+        val want = sheetH + if (toolsOpen) rowH * 3 else 0
+        paperH = minOf(want, bottom - 7 * cell)
+        sheet.layoutParams.height = paperH
+        sheet.requestLayout()
+        spot.height = height
+        place(minOf(restY, bottom - height).coerceAtLeast(0))
+    }
+
+    fun open() {
+        sheet.orientation = LinearLayout.VERTICAL
+        sheet.background = GradientDrawable().apply {
+            setColor(0xFFFFFFFF.toInt())
+            setStroke(dp(1), 0xFFDDDDDD.toInt())
         }
         // The middle of the top row is left empty for his legs
         val head = LinearLayout(context)
-        head.addView(button("✕") { onFold() }, LinearLayout.LayoutParams(dp(44), dp(34)))
-        head.addView(View(context), LinearLayout.LayoutParams(0, dp(34), 1f))
+        val gap = View(context)
+        head.addView(button("✕") { onFold() }, LinearLayout.LayoutParams(dp(40), dp(34)))
+        head.addView(button("Aa") { toggleTools() }, LinearLayout.LayoutParams(dp(40), dp(34)))
+        head.addView(gap, LinearLayout.LayoutParams(0, dp(34), 1f))
         head.addView(button("⤢") {
             save()
             onFull(num)
-        }, LinearLayout.LayoutParams(dp(44), dp(34)))
+        }, LinearLayout.LayoutParams(dp(40), dp(34)))
         sheet.addView(head)
 
         val bar = LinearLayout(context)
@@ -363,11 +529,13 @@ private class TangePaper(
             false
         }
         sheet.addView(edit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        buildTools()
+        sheet.addView(tools, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        root.addView(sheet, FrameLayout.LayoutParams(width, sheetH).apply { topMargin = 7 * cell })
+        root.addView(sheet, FrameLayout.LayoutParams(width, paperH).apply { topMargin = 7 * cell })
         root.addView(holder, FrameLayout.LayoutParams(11 * cell, 10 * cell, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         drags(holder, true)
-        drags(head.getChildAt(1), false)
+        drags(gap, false)
 
         load(store.pageCount(id))
         edit.setSelection(edit.length())
@@ -424,7 +592,7 @@ private class TangePaper(
         TangeLink.saveApp?.invoke()
         focused = true
         spot.flags = baseFlags
-        place(minOf(restY, (areaH * 0.52f).toInt() - height).coerceAtLeast(0))
+        fit()
         edit.postDelayed({
             edit.requestFocus()
             keyboard.showSoftInput(edit, 0)
@@ -437,7 +605,7 @@ private class TangePaper(
         keyboard.hideSoftInputFromWindow(root.windowToken, 0)
         edit.clearFocus()
         spot.flags = baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        place(restY)
+        fit()
         save()
     }
 
