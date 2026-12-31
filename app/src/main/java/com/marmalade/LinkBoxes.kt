@@ -40,14 +40,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
 
-val BoxGrey = Color(0xFF4A4A4A)
+val BoxGrey = Color(0xFF1F1F1F)
 
-// Two thin outlines peeking out under a box, for the 3D look
+// One thin outline peeking out under a box, for the 3D look
 @Composable
 private fun Depth(shape: RoundedCornerShape) {
-    listOf(8.dp, 4.dp).forEach {
-        Box(Modifier.fillMaxSize().offset(y = it).border(1.5.dp, BoxGrey, shape))
-    }
+    Box(Modifier.fillMaxSize().offset(y = 4.dp).border(1.5.dp, BoxGrey, shape))
 }
 
 private fun ordinal(n: Int) = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) {
