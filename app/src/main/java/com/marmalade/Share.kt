@@ -207,7 +207,6 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
 }
 
 private class PdfColors(val back: Int, val ink: Int, val card: Int, val accent: Int)
-
 private class Placed(val box: LinkBox, val rect: RectF, val collapsed: Boolean, val photo: Bitmap?)
 
 // Draws each note page the way the editor shows it
@@ -233,13 +232,11 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             )
             view.layout(0, 0, width, view.measuredHeight)
-
             val titleInk = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces[1]; textSize = sp(24f); color = c.ink }
             val small = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces[2]; textSize = sp(11f); color = c.ink }
             val name = note.title.ifBlank { "Untitled" }
             val title = StaticLayout.Builder.obtain(name, 0, name.length, titleInk, (width - 2 * pad).toInt()).build()
             val header = pad + title.height + 32 * d
-
             val placed = store.boxes(p.uid).map { b ->
                 val photo = if (b.tnote == 0L) loadImage(b.idx) else null
                 val ratio = photo?.let { it.height.toFloat() / it.width } ?: 1f
@@ -255,8 +252,7 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
                 val y = (view.lineY(b.anchor) + b.dy * d).coerceAtLeast(0f)
                 Placed(b, RectF(x, y, x + w, y + h), collapsed, photo)
             }
-
-            val bottom = maxOf(view.height.toFloat(), placed.maxOfOrNull { it.rect.bottom } ?: 0f)
+            val bottom = maxOf(view.height.toFloat(), placed.maxOfOrNull { it.rect.bottom + 8 * d } ?: 0f)
             val total = maxOf(header + bottom + pad, width * 1.6f)
             val scale = minOf(595f / width, 14400f / total)
             val page = pdf.startPage(
@@ -265,7 +261,6 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
             val canvas = page.canvas
             canvas.drawColor(c.back)
             canvas.scale(scale, scale)
-
             canvas.save()
             canvas.translate(pad, pad)
             title.draw(canvas)
@@ -273,20 +268,22 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
             canvas.drawText("Page $num / $count · ${words(p.text).size} words", pad, header - 10 * d, small)
             canvas.translate(0f, header)
             view.draw(canvas)
-
             val brush = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.5f * d
+                color = BoxGrey.toArgb()
+            }
             placed.forEach {
                 val r = it.rect
                 val isImage = it.box.tnote == 0L
                 val radius = (if (isImage) 12 else 18) * d
-                brush.style = Paint.Style.FILL
-                brush.color = c.accent
-                if (!isImage && !it.collapsed) {
-                    canvas.drawRoundRect(RectF(r).apply { offset(0f, 5 * d) }, radius, radius, brush)
+                // Two outlines underneath for the 3D look; the box covers all but their bottoms
+                if (!it.collapsed) listOf(8f, 4f).forEach { down ->
+                    canvas.drawRoundRect(RectF(r).apply { offset(0f, down * d) }, radius, radius, outline)
                 }
-                if (!it.collapsed) brush.color = c.card
+                brush.color = c.card
                 canvas.drawRoundRect(r, radius, radius, brush)
-                brush.color = Color.BLACK
                 if (it.collapsed) {
                     canvas.drawText(if (isImage) "Pic" else "Link", r.left + 12 * d, r.centerY() + 4 * d, small)
                 } else if (isImage) {
@@ -299,11 +296,8 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
                 } else {
                     val image = linkPicture(store, it.box, faces[1], r.width().toInt(), r.height().toInt(), c.ink, c.accent)
                     canvas.drawBitmap(image, null, r, brush)
-                    brush.style = Paint.Style.STROKE
-                    brush.strokeWidth = d
-                    brush.color = c.accent
-                    canvas.drawRoundRect(r, radius, radius, brush)
                 }
+                canvas.drawRoundRect(r, radius, radius, outline)
             }
             pdf.finishPage(page)
         }
