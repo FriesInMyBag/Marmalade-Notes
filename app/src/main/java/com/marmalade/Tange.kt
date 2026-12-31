@@ -226,7 +226,7 @@ private class TangePaper(
     private val areaW: Int,
     private val areaH: Int,
     private val onFold: () -> Unit,
-    private val onFull: (Int) -> Unit
+    private val onFull: (Long, Int) -> Unit
 ) {
     private val context = ContextThemeWrapper(base, android.R.style.Theme_Material_Light_NoActionBar)
     private val windows = base.getSystemService(WindowManager::class.java)
@@ -248,9 +248,9 @@ private class TangePaper(
     private var toolsOpen = false
     private var num = 1
     private var uid = 0L
-    private var boxes = emptyList<LinkBox>()
 
     private val edit = RichEditText(context)
+    private val layer = TangeBoxLayer(context, store, id, edit)
     private val holder = TangeView(context, cell, 0)
     private val title = TextView(context)
     private val pages = TextView(context)
@@ -266,6 +266,7 @@ private class TangePaper(
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             // A touch somewhere else gives the keyboard back to that app
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                layer.deselect()
                 rest()
                 return true
             }
@@ -372,6 +373,30 @@ private class TangePaper(
         TangeLink.loadApp?.invoke()
     }
 
+    // Steps aside while you choose a link or picture. "old" is the box being changed.
+    private fun pick(wantsImage: Boolean, old: LinkBox? = null) {
+        save()
+        rest()
+        TangePick.onLink = { note, page, word, index ->
+            if (old == null) layer.add(note, page, word, index)
+            else layer.replace(old, note, page, word, index)
+            TangeLink.loadApp?.invoke()
+        }
+        TangePick.onImage = { picked ->
+            if (old == null) layer.add(0L, 0L, "", picked)
+            else layer.replace(old, 0L, 0L, "", picked)
+            TangeLink.loadApp?.invoke()
+        }
+        TangePick.onDone = { root.visibility = View.VISIBLE }
+        root.visibility = View.GONE
+        context.startActivity(
+            Intent(context, TangePickActivity::class.java)
+                .putExtra("note", id)
+                .putExtra("image", wantsImage)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
     private fun buildTools() {
         tools.orientation = LinearLayout.VERTICAL
         tools.visibility = View.GONE
@@ -409,6 +434,10 @@ private class TangePaper(
         sizes.addView(sizeLabel, LinearLayout.LayoutParams(dp(26), rowH))
         tools.addView(sizes, LinearLayout.LayoutParams(-1, rowH))
 
+        val adds = listOf(
+            chip("+ Link") { pick(false) },
+            chip("+ Image") { pick(true) }
+        )
         val marks = listOf("No mark", "Yellow", "Orange", "Green", "Pink").mapIndexed { i, name ->
             chip(
                 name, fill = if (i == 0) GREY else MARKS[i], ring = true,
@@ -430,7 +459,7 @@ private class TangePaper(
             chip("Date") { edit.insert(DateFormat.getDateTimeInstance().format(Date())) },
             chip("+ Page") { addPage() }
         )
-        tools.addView(row(marks + extras), LinearLayout.LayoutParams(-1, rowH))
+        tools.addView(row(adds + marks + extras), LinearLayout.LayoutParams(-1, rowH))
     }
 
     private fun toggleTools() {
@@ -468,7 +497,7 @@ private class TangePaper(
         head.addView(gap, LinearLayout.LayoutParams(0, dp(34), 1f))
         head.addView(button("⤢") {
             save()
-            onFull(num)
+            onFull(id, num)
         }, LinearLayout.LayoutParams(dp(40), dp(34)))
         sheet.addView(head)
 
@@ -503,7 +532,7 @@ private class TangePaper(
             changed = { later() }
             cursorChanged = { watch() }
             edited = { at, removed, added ->
-                boxes.forEach {
+                layer.boxes.forEach {
                     if (it.anchor >= at + removed) it.anchor += added - removed
                     else if (it.anchor > at) it.anchor = at
                 }
@@ -521,6 +550,7 @@ private class TangePaper(
             if (e.actionMasked == MotionEvent.ACTION_DOWN) {
                 downX = e.rawX
                 downY = e.rawY
+                layer.deselect()
             }
             // A tap starts writing, a swipe only scrolls
             if (e.actionMasked == MotionEvent.ACTION_UP && !focused &&
@@ -528,7 +558,16 @@ private class TangePaper(
             ) wake()
             false
         }
-        sheet.addView(edit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        layer.onChange = { box -> pick(box.tnote == 0L, box) }
+        layer.onOpen = { note, page ->
+            save()
+            onFull(note, page)
+        }
+        // The boxes sit on top of the writing
+        val area = FrameLayout(context)
+        area.addView(edit, FrameLayout.LayoutParams(-1, -1))
+        area.addView(layer, FrameLayout.LayoutParams(-1, -1))
+        sheet.addView(area, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         buildTools()
         sheet.addView(tools, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -629,7 +668,7 @@ private class TangePaper(
         val page = store.page(id, n)
         num = n
         uid = page.uid
-        boxes = store.boxes(uid)
+        layer.show(uid)
         edit.load(page.text, page.spans, store.note(id).font)
         label()
     }
@@ -650,7 +689,10 @@ private class TangePaper(
             val at = edit.selectionStart
             load(n)
             edit.setSelection(at.coerceIn(0, edit.length()))
-        } else label()
+        } else {
+            layer.show(uid)
+            label()
+        }
     }
 
     private fun later() {
@@ -665,7 +707,7 @@ private class TangePaper(
         val n = store.pageNum(uid)
         if (n > 0) {
             store.save(id, store.note(id).title, n, edit.text.toString(), edit.encode())
-            boxes.forEach { store.moveBox(it) }
+            layer.boxes.forEach { store.moveBox(it) }
         }
         dirty = false
         TangeLink.loadApp?.invoke()
@@ -674,6 +716,9 @@ private class TangePaper(
     fun close() {
         save()
         TangeLink.loadPaper = null
+        TangePick.onLink = null
+        TangePick.onImage = null
+        TangePick.onDone = null
         keyboard.hideSoftInputFromWindow(root.windowToken, 0)
         windows.removeView(root)
         store.close()
@@ -922,11 +967,11 @@ class TangeService : Service() {
         TangeLink.saveApp?.invoke()
         windows.removeView(view)
         floating = false
-        paper = TangePaper(this, id, areaW, areaH, { fold() }) { page ->
+        paper = TangePaper(this, id, areaW, areaH, { fold() }) { note, page ->
             fold()
             startActivity(
                 Intent(this, MainActivity::class.java)
-                    .putExtra("note", id)
+                    .putExtra("note", note)
                     .putExtra("page", page)
                     .addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
