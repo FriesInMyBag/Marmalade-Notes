@@ -24,7 +24,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -41,7 +40,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
 
-private val BoxGrey = Color(0xFF9E9E9E)
+val BoxGrey = Color(0xFF4A4A4A)
+
+// Two thin outlines peeking out under a box, for the 3D look
+@Composable
+private fun Depth(shape: RoundedCornerShape) {
+    listOf(8.dp, 4.dp).forEach {
+        Box(Modifier.fillMaxSize().offset(y = it).border(1.5.dp, BoxGrey, shape))
+    }
+}
 
 private fun ordinal(n: Int) = "$n" + if (n % 100 in 11..13) "th" else when (n % 10) {
     1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th"
@@ -128,7 +135,7 @@ fun linkPicture(store: NoteStore, box: LinkBox, face: Typeface, w: Int, h: Int, 
 private fun Knob(label: String, modifier: Modifier) {
     Box(
         modifier.size(32.dp).background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
-            .border(1.dp, BoxGrey, CircleShape),
+            .border(1.5.dp, BoxGrey, CircleShape),
         contentAlignment = Alignment.Center
     ) { Text(label) }
 }
@@ -206,13 +213,21 @@ fun LinkCard(
             .graphicsLayer { rotationY = turn; rotationX = tilt; cameraDistance = 14 * density.density }
     ) {
         if (collapsed) Box(
-            Modifier.fillMaxSize().background(BoxGrey, shape),
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
+                .border(1.5.dp, BoxGrey, shape),
             contentAlignment = Alignment.Center
         ) {
-            Text(if (isImage) "Pic" else "Link", color = Color.White)
+            Text(if (isImage) "Pic" else "Link", color = MaterialTheme.colorScheme.onSurface)
         } else if (isImage) {
-            Box(Modifier.fillMaxSize().shadow(6.dp, shape).clip(shape).background(MaterialTheme.colorScheme.surfaceVariant)) {
-                if (photo != null) Image(photo.asImageBitmap(), "Picture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Depth(shape)
+            Box(
+                Modifier.fillMaxSize().clip(shape).background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.5.dp, BoxGrey, shape)
+            ) {
+                if (photo != null) Image(
+                    photo.asImageBitmap(), "Picture",
+                    Modifier.fillMaxSize().padding(1.5.dp).clip(shape), contentScale = ContentScale.Crop
+                )
             }
             if (controls) {
                 Knob("−", Modifier.align(Alignment.TopEnd).clickable { shrink(true) })
@@ -229,10 +244,10 @@ fun LinkCard(
             val length = words(box.word).size
             val ink = MaterialTheme.colorScheme.onSurface.toArgb()
             val accent = MaterialTheme.colorScheme.primary.toArgb()
-            Box(Modifier.fillMaxSize().offset(y = 5.dp).shadow(10.dp, shape).background(BoxGrey, shape))
+            Depth(shape)
             Box(
                 Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant, shape)
-                    .border(1.dp, BoxGrey, shape),
+                    .border(1.5.dp, BoxGrey, shape),
                 contentAlignment = Alignment.Center
             ) {
                 if (turn <= 90f) {
