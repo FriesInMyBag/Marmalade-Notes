@@ -209,11 +209,93 @@ private fun fromJson(context: Context, store: NoteStore, json: String) {
 private class PdfColors(val back: Int, val ink: Int, val card: Int, val accent: Int)
 private class Placed(val box: LinkBox, val rect: RectF, val collapsed: Boolean, val photo: Bitmap?)
 
+private val PENCIL = Color.rgb(0x3C, 0x3C, 0x42)
+private val SHEET = Color.rgb(0xFB, 0xF8, 0xF0)
+
+// A hand-drawn outline: a few light, slightly shaky passes
+private fun sketch(canvas: Canvas, r: RectF, radius: Float, d: Float, seed: Int) {
+    val random = Random(seed)
+    val shape = Path().apply { addRoundRect(r, radius, radius, Path.Direction.CW) }
+    val measure = PathMeasure(shape, true)
+    val point = FloatArray(2)
+    val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = PENCIL
+    }
+    listOf(210, 130, 85).forEach { strength ->
+        val line = Path()
+        var at = 0f
+        while (at < measure.length) {
+            measure.getPosTan(at, point, null)
+            val x = point[0] + (random.nextFloat() - 0.5f) * 1.6f * d
+            val y = point[1] + (random.nextFloat() - 0.5f) * 1.6f * d
+            if (at == 0f) line.moveTo(x, y) else line.lineTo(x, y)
+            at += 7 * d
+        }
+        line.close()
+        pen.alpha = strength
+        pen.strokeWidth = 0.9f * d
+        canvas.drawPath(line, pen)
+    }
+}
+
+// Clear in the middle, softer and lighter toward the border
+private fun soften(canvas: Canvas, r: RectF, radius: Float, d: Float) {
+    val veil = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2 * d
+        color = SHEET
+    }
+    for (i in 0 until 10) {
+        val inset = (i * 2 + 1) * d
+        val left = 1f - i / 10f
+        veil.alpha = (210 * left * left).toInt()
+        val corner = (radius - inset).coerceAtLeast(2 * d)
+        canvas.drawRoundRect(RectF(r).apply { inset(inset, inset) }, corner, corner, veil)
+    }
+}
+
+// Redraws a copy of the photo with color pencil strokes; the original is not changed
+private fun colorPencil(photo: Bitmap, wide: Float, tall: Float): Bitmap {
+    val w = wide.toInt().coerceIn(2, 700)
+    val h = (w * tall / wide).toInt().coerceIn(2, 1400)
+    val source = IntArray(w * h)
+    Bitmap.createScaledBitmap(photo, w, h, true).getPixels(source, 0, w, 0, 0, w, h)
+    val out = IntArray(w * h)
+    val random = Random(w * 31 + h)
+    fun light(c: Int) = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10
+    for (y in 0 until h) for (x in 0 until w) {
+        val i = y * w + x
+        val c = source[i]
+        val lum = light(c)
+        val edge = kotlin.math.abs(lum - light(source[if (x < w - 1) i + 1 else i])) +
+            kotlin.math.abs(lum - light(source[if (y < h - 1) i + w else i]))
+        val stroke = (x + y + random.nextInt(3)) % 6 < 4
+        val cover = (0.45f + 0.55f * (1f - lum / 255f)) * (if (stroke) 1f else 0.55f)
+        val line = (edge / 90f).coerceAtMost(0.8f)
+        fun mix(value: Int, paper: Int, lead: Int): Int {
+            val rich = (lum + (value - lum) * 1.35f).coerceIn(0f, 255f)
+            val colored = paper + (rich - paper) * cover
+            return (colored + (lead - colored) * line).toInt().coerceIn(0, 255)
+        }
+        out[i] = Color.rgb(
+            mix(Color.red(c), 0xFB, 0x3C),
+            mix(Color.green(c), 0xF8, 0x3C),
+            mix(Color.blue(c), 0xF0, 0x42)
+        )
+    }
+    return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+}
+
 // Draws each note page the way the editor shows it
 private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, width: Int, c: PdfColors) {
     val faces = loadFaces(context)
     val note = store.note(id)
     val prefs = context.getSharedPreferences("boxes", Context.MODE_PRIVATE)
+    val isTange = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
+        .all["tangeNote"]?.toString()?.toLongOrNull() == id
     val metrics = context.resources.displayMetrics
     val d = metrics.density
     fun sp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, metrics)
@@ -252,7 +334,7 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
                 val y = (view.lineY(b.anchor) + b.dy * d).coerceAtLeast(0f)
                 Placed(b, RectF(x, y, x + w, y + h), collapsed, photo)
             }
-            val bottom = maxOf(view.height.toFloat(), placed.maxOfOrNull { it.rect.bottom + 8 * d } ?: 0f)
+            val bottom = maxOf(view.height.toFloat(), placed.maxOfOrNull { it.rect.bottom + 6 * d } ?: 0f)
             val total = maxOf(header + bottom + pad, width * 1.6f)
             val scale = minOf(595f / width, 14400f / total)
             val page = pdf.startPage(
@@ -274,30 +356,40 @@ private fun writePdf(context: Context, store: NoteStore, id: Long, uri: Uri, wid
                 strokeWidth = 1.5f * d
                 color = BoxGrey.toArgb()
             }
+            val penciled = TextPaint(small).apply { color = PENCIL }
             placed.forEach {
                 val r = it.rect
                 val isImage = it.box.tnote == 0L
                 val radius = (if (isImage) 12 else 18) * d
-                // Two outlines underneath for the 3D look; the box covers all but their bottoms
-                if (!it.collapsed) listOf(8f, 4f).forEach { down ->
-                    canvas.drawRoundRect(RectF(r).apply { offset(0f, down * d) }, radius, radius, outline)
+                // One outline underneath for the 3D look; Tange's boxes are flat paper
+                if (!isTange && !it.collapsed) {
+                    canvas.drawRoundRect(RectF(r).apply { offset(0f, 4 * d) }, radius, radius, outline)
                 }
-                brush.color = c.card
+                brush.color = if (isTange) SHEET else c.card
                 canvas.drawRoundRect(r, radius, radius, brush)
+                canvas.save()
+                canvas.clipPath(Path().apply { addRoundRect(r, radius, radius, Path.Direction.CW) })
                 if (it.collapsed) {
-                    canvas.drawText(if (isImage) "Pic" else "Link", r.left + 12 * d, r.centerY() + 4 * d, small)
+                    canvas.drawText(
+                        if (isImage) "Pic" else "Link", r.left + 12 * d, r.centerY() + 4 * d,
+                        if (isTange) penciled else small
+                    )
                 } else if (isImage) {
                     it.photo?.let { photo ->
-                        canvas.save()
-                        canvas.clipPath(Path().apply { addRoundRect(r, radius, radius, Path.Direction.CW) })
-                        canvas.drawBitmap(photo, null, r, brush)
-                        canvas.restore()
+                        val shown = if (isTange) colorPencil(photo, r.width(), r.height()) else photo
+                        canvas.drawBitmap(shown, null, r, brush)
                     }
                 } else {
-                    val image = linkPicture(store, it.box, faces[1], r.width().toInt(), r.height().toInt(), c.ink, c.accent)
+                    val image = linkPicture(
+                        store, it.box, faces[1], r.width().toInt(), r.height().toInt(),
+                        if (isTange) PENCIL else c.ink, c.accent
+                    )
                     canvas.drawBitmap(image, null, r, brush)
+                    if (isTange) soften(canvas, r, radius, d)
                 }
-                canvas.drawRoundRect(r, radius, radius, outline)
+                canvas.restore()
+                if (isTange) sketch(canvas, r, radius, d, it.box.id.hashCode())
+                else canvas.drawRoundRect(r, radius, radius, outline)
             }
             pdf.finishPage(page)
         }
