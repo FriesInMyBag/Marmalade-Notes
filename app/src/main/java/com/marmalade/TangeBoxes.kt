@@ -1,5 +1,6 @@
 package com.marmalade
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.*
@@ -7,11 +8,14 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import java.io.File
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.random.Random
 
 private const val GRAPHITE = 0xFF3C3C42.toInt()
@@ -43,6 +47,7 @@ class TangeBoxLayer(
 
     init {
         imageDir = File(context.filesDir, "images")
+        clipChildren = false
     }
 
     override fun onAttachedToWindow() {
@@ -102,6 +107,13 @@ class TangeBoxLayer(
         private var active = false
         private var flipped = false
         private var cache: Bitmap? = null
+        private var backTitle = ""
+        private var backWhere = ""
+
+        // 0 = stuck down, 1 = peeled off
+        private var lift = 0f
+        private var anim: ValueAnimator? = null
+        private var ignored = false
 
         // While dragging, the box follows the finger instead of its saved place
         private var held = false
@@ -122,6 +134,12 @@ class TangeBoxLayer(
 
         init {
             setLayerType(LAYER_TYPE_SOFTWARE, null)
+            cameraDistance = 4000 * d
+        }
+
+        override fun onDetachedFromWindow() {
+            anim?.cancel()
+            super.onDetachedFromWindow()
         }
 
         private fun size(): Pair<Float, Float> {
@@ -147,28 +165,79 @@ class TangeBoxLayer(
                 py = edit.lineY(box.anchor).toFloat() + box.dy * d - edit.scrollY
             }
             translationX = px - margin
-            translationY = py - margin
+            translationY = py - margin - 10 * d * lift
         }
 
         fun choose(value: Boolean) {
             if (active == value) return
             active = value
-            invalidate()
+            peel(value)
         }
 
+        // Peels off, turns over, and sticks back down
+        private fun peel(toBack: Boolean) {
+            anim?.cancel()
+            if (toBack && !isImage) readBack()
+            val run = ValueAnimator.ofFloat(0f, 1f)
+            run.duration = 650
+            run.interpolator = LinearInterpolator()
+            run.addUpdateListener {
+                val t = it.animatedValue as Float
+                lift = when {
+                    t < 0.3f -> t / 0.3f
+                    t < 0.7f -> 1f
+                    else -> ((1f - t) / 0.3f).coerceAtLeast(0f)
+                }
+                val turn = ((t - 0.3f) / 0.4f).coerceIn(0f, 1f)
+                if (turn >= 0.5f) flipped = toBack
+                rotationY = if (turn < 0.5f) turn * 180f else (turn - 1f) * 180f
+                // A little press as it sticks back
+                val press = if (t > 0.85f) sin((t - 0.85f) / 0.15f * PI.toFloat()) * 0.04f else 0f
+                val scale = 1f + 0.07f * lift - press
+                scaleX = scale
+                scaleY = scale
+                rotation = -3f * lift
+                invalidate()
+            }
+            anim = run
+            run.start()
+        }
+
+        private fun readBack() {
+            val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
+            backTitle = store.note(box.tnote).title.ifBlank { "Untitled" }
+            val number = if (box.word.isEmpty()) 0
+            else locate(store.page(box.tnote, maxOf(page, 1)).text, box.word, box.idx)
+            val where = if (box.tpage == 0L) "Whole note" else "Page $page"
+            backWhere = if (number > 0) "$where · word $number" else where
+        }
+
+        private fun dotSize(): Float {
+            val small = minOf(width - 2 * margin, height - 2 * margin)
+            return minOf(13 * d, small * 0.2f)
+        }
+
+        // The glue dots sit inside the corners of the paper
         private fun corners(): List<PointF> {
-            val r = width - margin
-            val b = height - margin
-            return listOf(PointF(margin, margin), PointF(r, margin), PointF(margin, b), PointF(r, b))
+            val inset = dotSize() + 4 * d
+            val l = margin + inset
+            val t = margin + inset
+            val r = width - margin - inset
+            val b = height - margin - inset
+            return listOf(PointF(l, t), PointF(r, t), PointF(l, b), PointF(r, b))
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    corner = if (active) corners().indexOfFirst { hypot(e.x - it.x, e.y - it.y) <= margin } else -1
                     val inside = e.x in margin..(width - margin) && e.y in margin..(height - margin)
-                    if (corner < 0 && !inside) return false
+                    if (!inside) return false
                     parent.requestDisallowInterceptTouchEvent(true)
+                    ignored = anim?.isRunning == true
+                    if (ignored) return true
+                    corner = if (active) {
+                        corners().indexOfFirst { hypot(e.x - it.x, e.y - it.y) <= dotSize() + 5 * d }
+                    } else -1
                     downX = e.rawX
                     downY = e.rawY
                     startX = px
@@ -179,6 +248,7 @@ class TangeBoxLayer(
                     moved = false
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (ignored) return true
                     val dx = e.rawX - downX
                     val dy = e.rawY - downY
                     if (!moved && hypot(dx, dy) > slop) moved = true
@@ -191,6 +261,7 @@ class TangeBoxLayer(
                     place()
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (ignored) return true
                     if (held) commit() else if (!moved) tap(e.eventTime)
                 }
                 MotionEvent.ACTION_CANCEL -> if (held) commit()
@@ -238,30 +309,19 @@ class TangeBoxLayer(
                 0 -> remove(box)
                 1 -> onChange(box)
                 2 -> if (!isImage) {
-                    flipped = !flipped
-                    cache = null
-                    animate().cancel()
-                    rotationY = -90f
-                    animate().rotationY(0f).setDuration(250).start()
+                    val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
+                    onOpen(box.tnote, page)
                 }
                 3 -> choose(false)
                 else -> {
                     if (time - lastTap < 350) {
                         val show = !active
-                        deselect()
+                        if (show) deselect()
                         choose(show)
                         lastTap = 0L
-                        return
-                    }
-                    lastTap = time
-                    // A tap on the back of a box opens what it links to
-                    if (flipped && !active) {
-                        val page = if (box.tpage == 0L) 1 else store.pageNum(box.tpage)
-                        onOpen(box.tnote, page)
-                    }
+                    } else lastTap = time
                 }
             }
-            invalidate()
         }
 
         // A hand-drawn line: slightly wobbly, the same every time for this box
@@ -363,8 +423,7 @@ class TangeBoxLayer(
                 strokeCap = Paint.Cap.ROUND
             }
             for (yy in 0 until h step step) for (xx in 0 until w step step) {
-                val color = small.getPixel(xx, yy)
-                pen.color = color
+                pen.color = small.getPixel(xx, yy)
                 pen.alpha = 190
                 val len = step * (1f + random.nextFloat())
                 val ox = xx + random.nextFloat() * step
@@ -399,13 +458,55 @@ class TangeBoxLayer(
 
         override fun onDraw(c: Canvas) {
             val r = RectF(margin, margin, width - margin, height - margin)
+            if (r.width() < 8 || r.height() < 8) return
+
+            // The lifted corner is cut away while peeling
+            val s = lift * minOf(r.width(), r.height()) * 0.45f
+            c.save()
+            if (s > 1f) c.clipOutPath(Path().apply {
+                moveTo(r.right - s, r.bottom + margin)
+                lineTo(r.right - s, r.bottom)
+                lineTo(r.right, r.bottom - s)
+                lineTo(r.right + margin, r.bottom - s)
+                lineTo(r.right + margin, r.bottom + margin)
+                close()
+            })
+            face(c, r)
+            c.restore()
+
+            if (s > 1f) {
+                val flap = Path().apply {
+                    moveTo(r.right - s, r.bottom)
+                    lineTo(r.right, r.bottom - s)
+                    quadTo(r.right - s * 0.6f, r.bottom - s * 0.8f, r.right - s * 0.9f, r.bottom - s * 0.9f)
+                    close()
+                }
+                brush.color = 0xFFE9E4D6.toInt()
+                brush.setShadowLayer(5 * d, -2 * d, -2 * d, 0x50000000)
+                c.drawPath(flap, brush)
+                brush.clearShadowLayer()
+            }
+
+            if (active && lift == 0f && !collapsed) {
+                val icons = listOf("✕", if (isImage) "🖼" else "🔗", if (isImage) "⤡" else "↗", "✔")
+                val size = dotSize()
+                corners().forEachIndexed { i, point ->
+                    brush.color = GLUE
+                    brush.setShadowLayer(3 * d, 0f, d, 0x40000000)
+                    c.drawCircle(point.x, point.y, size, brush)
+                    brush.clearShadowLayer()
+                    label(c, icons[i], point.x, point.y + size * 0.38f, size, true)
+                }
+            }
+        }
+
+        private fun face(c: Canvas, r: RectF) {
             val w = r.width().toInt()
             val h = r.height().toInt()
-            if (w < 8 || h < 8) return
 
-            // The paper, with a soft shadow
+            // The paper, with a shadow that grows as it lifts
             brush.color = PAPER
-            brush.setShadowLayer(6 * d, 0f, 3 * d, 0x50000000)
+            brush.setShadowLayer((6 + 3 * lift) * d, 0f, (3 + 3 * lift) * d, 0x50000000)
             c.drawRect(r, brush)
             brush.clearShadowLayer()
 
@@ -415,7 +516,14 @@ class TangeBoxLayer(
                 return
             }
 
-            if (isImage) {
+            if (flipped) {
+                if (isImage) {
+                    label(c, "Picture", r.centerX(), r.centerY() + 5 * d, 15 * d, true)
+                } else {
+                    label(c, backTitle, r.centerX(), r.top + h * 0.4f, 17 * d, true)
+                    label(c, backWhere, r.centerX(), r.top + h * 0.62f, 13 * d)
+                }
+            } else if (isImage) {
                 val inner = RectF(r).apply { inset(7 * d, 7 * d) }
                 val source = photo
                 if (source != null) {
@@ -424,14 +532,6 @@ class TangeBoxLayer(
                     c.drawBitmap(art, null, inner, brush)
                 }
                 sketch(c, inner, box.id + 1, 200)
-            } else if (flipped) {
-                val title = store.note(box.tnote).title.ifBlank { "Untitled" }
-                val page = if (box.tpage == 0L) "Whole note" else "Page ${store.pageNum(box.tpage)}"
-                val number = if (box.word.isEmpty()) 0
-                else locate(store.page(box.tnote, maxOf(store.pageNum(box.tpage), 1)).text, box.word, box.idx)
-                label(c, title, r.centerX(), r.top + h * 0.34f, 17 * d, true)
-                label(c, if (number > 0) "$page · word $number" else page, r.centerX(), r.top + h * 0.58f, 13 * d)
-                label(c, "Tap to open", r.centerX(), r.top + h * 0.82f, 12 * d)
             } else {
                 val art = cache?.takeIf { it.width == w && it.height == h } ?: lens(w, h).also { cache = it }
                 c.drawBitmap(art, null, r, brush)
@@ -468,17 +568,6 @@ class TangeBoxLayer(
 
             sketch(c, r, box.id, 220)
             sketch(c, r, box.id + 99, 110)
-
-            if (active) {
-                val icons = listOf("✕", if (isImage) "🖼" else "🔗", if (isImage) "⤡" else "🔄", "✔")
-                corners().forEachIndexed { i, point ->
-                    brush.color = GLUE
-                    brush.setShadowLayer(3 * d, 0f, d, 0x40000000)
-                    c.drawCircle(point.x, point.y, 13 * d, brush)
-                    brush.clearShadowLayer()
-                    label(c, icons[i], point.x, point.y + 5 * d, 13 * d, true)
-                }
-            }
         }
     }
 }
